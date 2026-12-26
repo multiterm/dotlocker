@@ -211,6 +211,26 @@ export function listTokens(db: DB, org: string): readonly TokenRecord[] {
   return rows.map(rowToRecord);
 }
 
+export function updateTokenScopes(
+  db: DB,
+  id: string,
+  org: string,
+  scopes: readonly TokenScope[],
+): TokenRecord {
+  validateScopes(scopes, org);
+  const result = db
+    .prepare("UPDATE tokens SET scopes = ? WHERE id = ? AND org = ? AND revoked_at IS NULL")
+    .run(JSON.stringify(scopes), id, org);
+  if (result.changes !== 1) throw new NotFoundError(`token '${id}' not found or already revoked`);
+  const row = db
+    .prepare(
+      `SELECT id, org, hash, salt, scopes, label, user_email, service, created_at, expires_at, revoked_at
+       FROM tokens WHERE id = ?`,
+    )
+    .get(id) as TokenRow;
+  return rowToRecord(row);
+}
+
 export function revokeToken(db: DB, id: string): void {
   const res = db
     .prepare("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")

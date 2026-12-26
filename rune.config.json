@@ -1,0 +1,5 @@
+{
+  "extends": "./Runefile",
+  "cache": { "enabled": false },
+  "scripts": {}
+}

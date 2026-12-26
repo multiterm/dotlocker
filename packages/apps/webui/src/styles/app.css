@@ -122,14 +122,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pl-page-enter,
-  .pl-popover-enter,
-  .pl-card-enter,
-  .pl-chart-enter,
-  .pl-chart-line,
-  .pl-pulse {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
   }
+}
+
+:focus-visible {
+  outline: 2px solid var(--pl-primary);
+  outline-offset: 3px;
 }
 
 @layer components {
@@ -213,7 +216,7 @@
 
   .card button.danger,
   .modal button.danger {
-    @apply border-[var(--pl-danger)] bg-[var(--pl-danger)] text-white;
+    @apply border-[var(--pl-danger)] bg-[var(--pl-danger)] text-white mode-dark:text-[var(--pl-bg)];
   }
 
   .card button.inline,
@@ -253,22 +256,5 @@
   .card pre,
   .copybox {
     @apply mt-4 max-h-[420px] overflow-auto rounded-[var(--pl-radius-xs)] border border-[var(--pl-line)] bg-[var(--pl-bg)] p-3 text-xs leading-5 text-[var(--pl-muted)];
-  }
-
-  .modal-backdrop {
-    @apply fixed inset-0 z-50 grid place-items-center bg-black/55 p-4 backdrop-blur-sm;
-  }
-
-  .modal {
-    @apply max-h-[85vh] w-full max-w-2xl overflow-auto rounded-[var(--pl-radius-sm)] border border-[var(--pl-line)] bg-[var(--pl-elevated)] p-5 text-[var(--pl-text)];
-    box-shadow: var(--pl-shadow-hard);
-  }
-
-  .modal-head {
-    @apply mb-4 flex items-center justify-between gap-4 border-b border-[var(--pl-line)] pb-3;
-  }
-
-  .modal-head h3 {
-    @apply mb-0;
   }
 }

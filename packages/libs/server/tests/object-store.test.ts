@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
+import { beforeAll, describe, expect, it } from "vitest";
 import { S3ObjectStore } from "../src/object-store.js";
+import { exerciseObjects } from "./object-contract.js";
 
 const endpoint = process.env.DOTLOCKER_TEST_S3_ENDPOINT;
 const credentials =
@@ -12,10 +12,24 @@ const credentials =
     : undefined;
 
 describe.skipIf(!endpoint || !credentials)("S3ObjectStore", () => {
-  const bucket = process.env.DOTLOCKER_TEST_S3_BUCKET ?? "dotlocker-preview";
+  const bucket = process.env.DOTLOCKER_TEST_S3_BUCKET;
+  const options = {
+    endpoint: endpoint!,
+    region: process.env.DOTLOCKER_TEST_S3_REGION ?? "garage",
+    bucket: bucket!,
+    ...credentials!,
+  };
   let store: S3ObjectStore;
-  beforeAll(async () => {
-    store = new S3ObjectStore({ endpoint: endpoint!, region: "garage", bucket, ...credentials! });
+  beforeAll(() => {
+    if (
+      !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint!) ||
+      !/^dotlocker-fixture-[0-9a-f]{16}$/.test(bucket ?? "")
+    )
+      throw new Error("Only disposable loopback buckets are permitted; run rune test-storage");
+    store = new S3ObjectStore(options);
+  });
+  it("satisfies the filesystem object contract", async () => {
+    await exerciseObjects(new S3ObjectStore({ ...options, maxBytes: 3 }));
   });
   it("round-trips paths and content-addressed blobs", async () => {
     const body = Buffer.from("garage object");

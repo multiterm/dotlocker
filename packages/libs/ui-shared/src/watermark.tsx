@@ -10,15 +10,10 @@ export interface DotlockerBrandProps extends HTMLAttributes<HTMLSpanElement> {
 export function DotlockerBrand({ variant = "wordmark", className, ...props }: DotlockerBrandProps) {
   const mark = variant === "mark";
   return (
-    <span
-      aria-label="dot.locker"
-      className={cn("inline-flex shrink-0 items-center", className)}
-      {...props}
-    >
+    <span className={cn("inline-flex shrink-0 items-center", className)} {...props}>
       <img
         src={mark ? markUrl : wordmarkUrl}
-        alt=""
-        aria-hidden="true"
+        alt="dot.locker"
         className={cn(
           "block dark:invert mode-dark:invert",
           mark ? "h-8 w-auto" : "h-5 w-auto max-w-[164px]",

@@ -2,6 +2,7 @@
 
 import {
   bigint,
+  bigserial,
   index,
   integer,
   pgTable,
@@ -30,9 +31,8 @@ export const authTokens = pgTable(
   "auth_tokens",
   {
     id: text("id").primaryKey(),
-    userEmail: text("user_email")
-      .notNull()
-      .references(() => users.email, { onDelete: "cascade" }),
+    userEmail: text("user_email").references(() => users.email),
+    service: text("service"),
     org: text("org")
       .notNull()
       .references(() => orgs.name, { onDelete: "cascade" }),
@@ -148,6 +148,35 @@ export const fileRecords = pgTable(
   }),
 );
 
+export const publicFiles = pgTable("public_files", {
+  id: text("id").primaryKey(),
+  path: text("path")
+    .unique()
+    .notNull()
+    .references(() => fileRecords.path, { onDelete: "cascade" }),
+  org: text("org")
+    .notNull()
+    .references(() => orgs.name, { onDelete: "cascade" }),
+  sha256: text("sha256"),
+  createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  createdBy: text("created_by").references(() => users.email),
+});
+
+export const runtimeUploads = pgTable(
+  "runtime_uploads",
+  {
+    org: text("org")
+      .notNull()
+      .references(() => orgs.name, { onDelete: "cascade" }),
+    repo: text("repo").notNull(),
+    runtime: text("runtime").notNull(),
+    tokenId: text("token_id").notNull(),
+    sha256: text("sha256").notNull(),
+    expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.org, t.repo, t.runtime, t.tokenId, t.sha256] }) }),
+);
+
 export const runtimeVersions = pgTable(
   "runtime_versions",
   {
@@ -155,19 +184,26 @@ export const runtimeVersions = pgTable(
     shortHash: text("short_hash").notNull(),
     treeHash: text("tree_hash").notNull(),
     parentHash: text("parent_hash"),
-    org: text("org").notNull().references(() => orgs.name, { onDelete: "cascade" }),
+    restoredFrom: text("restored_from"),
+    org: text("org")
+      .notNull()
+      .references(() => orgs.name, { onDelete: "cascade" }),
     repo: text("repo").notNull(),
     runtime: text("runtime").notNull(),
     createdAt: bigint("created_at", { mode: "number" }).notNull(),
     createdBy: text("created_by").references(() => users.email),
   },
-  (t) => ({ historyIdx: index("runtime_versions_history_idx").on(t.org, t.repo, t.runtime, t.createdAt) }),
+  (t) => ({
+    historyIdx: index("runtime_versions_history_idx").on(t.org, t.repo, t.runtime, t.createdAt),
+  }),
 );
 
 export const runtimeVersionFiles = pgTable(
   "runtime_version_files",
   {
-    versionHash: text("version_hash").notNull().references(() => runtimeVersions.hash, { onDelete: "cascade" }),
+    versionHash: text("version_hash")
+      .notNull()
+      .references(() => runtimeVersions.hash, { onDelete: "cascade" }),
     path: text("path").notNull(),
     sha256: text("sha256").notNull(),
     size: integer("size").notNull(),
@@ -178,10 +214,14 @@ export const runtimeVersionFiles = pgTable(
 export const runtimeHeads = pgTable(
   "runtime_heads",
   {
-    org: text("org").notNull().references(() => orgs.name, { onDelete: "cascade" }),
+    org: text("org")
+      .notNull()
+      .references(() => orgs.name, { onDelete: "cascade" }),
     repo: text("repo").notNull(),
     runtime: text("runtime").notNull(),
-    versionHash: text("version_hash").notNull().references(() => runtimeVersions.hash),
+    versionHash: text("version_hash")
+      .notNull()
+      .references(() => runtimeVersions.hash),
   },
   (t) => ({ pk: primaryKey({ columns: [t.org, t.repo, t.runtime] }) }),
 );
@@ -190,7 +230,9 @@ export const webhookEndpoints = pgTable(
   "webhook_endpoints",
   {
     id: text("id").primaryKey(),
-    org: text("org").notNull().references(() => orgs.name, { onDelete: "cascade" }),
+    org: text("org")
+      .notNull()
+      .references(() => orgs.name, { onDelete: "cascade" }),
     name: text("name").notNull(),
     url: text("url").notNull(),
     events: text("events").notNull(),
@@ -208,7 +250,9 @@ export const webhookDeliveries = pgTable(
   "webhook_deliveries",
   {
     id: text("id").primaryKey(),
-    webhookId: text("webhook_id").notNull().references(() => webhookEndpoints.id, { onDelete: "cascade" }),
+    webhookId: text("webhook_id")
+      .notNull()
+      .references(() => webhookEndpoints.id, { onDelete: "cascade" }),
     event: text("event").notNull(),
     payload: text("payload").notNull(),
     status: text("status").notNull(),
@@ -216,14 +260,25 @@ export const webhookDeliveries = pgTable(
     error: text("error"),
     createdAt: bigint("created_at", { mode: "number" }).notNull(),
     completedAt: bigint("completed_at", { mode: "number" }),
+    destinationHash: text("destination_hash"),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: bigint("available_at", { mode: "number" }).notNull().default(0),
+    leaseId: text("lease_id"),
   },
-  (t) => ({ endpointIdx: index("webhook_deliveries_endpoint_idx").on(t.webhookId, t.createdAt) }),
+  (t) => ({
+    endpointIdx: index("webhook_deliveries_endpoint_idx").on(t.webhookId, t.createdAt),
+    availableIdx: index("webhook_deliveries_available_idx").on(
+      t.status,
+      t.availableAt,
+      t.createdAt,
+    ),
+  }),
 );
 
 export const audit = pgTable(
   "audit",
   {
-    id: bigint("id", { mode: "number" }).primaryKey(),
+    id: bigserial("id", { mode: "number" }).primaryKey(),
     ts: bigint("ts", { mode: "number" }).notNull(),
     org: text("org").notNull(),
     tokenId: text("token_id"),

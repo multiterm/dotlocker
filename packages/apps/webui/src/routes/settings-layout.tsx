@@ -11,10 +11,14 @@ export const SettingsLayoutRoute = createRoute({
 });
 
 const headers: Record<string, [string, string]> = {
-  "/settings": ["General settings", "Organization, connection, and dashboard preferences."],
-  "/users": ["Users & access", "Provision Keyname identities and manage organization access."],
-  "/tokens": ["API keys & sessions", "Manage scoped credentials and active browser sessions."],
-  "/logs": ["Admin logs", "Review and export organization security and activity events."],
+  "/settings": [
+    "General settings",
+    "Personal access, organizations, projects, and dashboard preferences.",
+  ],
+  "/settings/api-keys": [
+    "API keys & sessions",
+    "Review key management and browser sessions in this organization.",
+  ],
   "/settings/webhooks": ["Webhooks", "Deliver signed dot.locker events to your systems."],
   "/settings/integrations": [
     "Integrations",
@@ -27,7 +31,7 @@ function SettingsLayout() {
   const [title, description] = headers[path] ?? headers["/settings"]!;
   return (
     <div className="grid min-h-[calc(100vh-7rem)] min-w-0 grid-cols-[216px_minmax(0,1fr)] max-md:grid-cols-1">
-      <SettingsSidebar />
+      <SettingsSidebar section="settings" />
       <ScrollArea className="grid min-w-0 content-start gap-5 overflow-y-auto p-5 pb-20 max-md:overflow-visible max-sm:p-3 max-sm:pb-24 xl:p-6 xl:pb-20">
         <section className="mb-1">
           <Text as="h1" variant="page">

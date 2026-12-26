@@ -1,513 +1,374 @@
-// #region -- Client CLI subcommands ------------------------
-
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { fstatSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import prompts from "prompts";
 import type { Argv, CommandModule } from "yargs";
+import { createHash } from "node:crypto";
 import {
+  ConfigError,
+  ConflictError,
+  diffManifests,
+  integrations,
+  PlutoError,
+  requirePrivateOutput,
+  treePreimage,
+  resolveVersion,
+  runtimePrefix,
+  type Integration,
+} from "@dotlocker/shared";
+import {
+  diagnoseRuntime,
+  inspectPreparedSchema,
+  runtimeSetup,
+  runtimeStatus,
+  versionSummaries,
+  compareReleases,
+  runtimeDrift,
+} from "./diagnostics.js";
+import {
+  discoverConfigFile,
   resolveClient,
   resolveFramework,
   type CliFlags,
   type ResolvedClient,
-  type ResolvedFramework,
 } from "./config.js";
-import { PlutoClient } from "./http.js";
-import { ConfigError, PlutoError } from "@dotlocker/shared";
+import { PlutoClient, safeServer } from "./http.js";
+import {
+  prepareLocal,
+  pullFiles,
+  pushFiles,
+  stageFiles,
+  syncFiles,
+  verifyManifest,
+} from "./transfer.js";
+import { preparedRuntime, runtimeTarget } from "./activation.js";
 
-interface CommonFlags extends CliFlags {
-  readonly cwd?: string;
+interface Args extends CliFlags {
+  cwd?: string;
+  json?: boolean;
+  out?: string;
+  dir?: string;
+  version?: string;
+  expectedVersion?: string;
+  profile?: string;
+  force?: boolean;
+  dryRun?: boolean;
+  from?: string;
+  to?: string;
+  ref?: string;
+  email?: string;
+  integration?: Integration;
+  inspectPrepared?: boolean;
+  _: Array<string | number>;
+  "--"?: string[];
 }
-
-function commonOptions(yargs: Argv): Argv<CommonFlags> {
-  return yargs
-    .option("server", { type: "string", describe: "dot.locker server URL" })
-    .option("token", {
-      type: "string",
-      describe: "Bearer token (env: DOTLOCKER_TOKEN; legacy: PLUTO_TOKEN)",
-    })
+function options(y: Argv) {
+  return y
+    .option("server", { type: "string", describe: "Dotlocker API origin" })
     .option("org", { type: "string" })
-    .option("repo", { type: "string", describe: "Repository namespace under org" })
-    .option("runtime", { type: "string", describe: "Runtime namespace (dev, preview, prod, ...)" })
-    .option("target-dir", {
-      type: "string",
-      describe: "Local directory to sync (default: .locker)",
-    })
-    .option("config", {
-      type: "string",
-      alias: "c",
-      describe: "Explicit config file path",
-    }) as Argv<CommonFlags>;
+    .option("repo", { type: "string" })
+    .option("runtime", { type: "string", describe: "Repository runtime name" })
+    .option("target-dir", { type: "string", describe: "Runtime root (default: .locker)" })
+    .option("config", { type: "string", alias: "c", describe: "Explicit repository config" })
+    .option("json", { type: "boolean", describe: "Machine-readable output" });
 }
-
-async function resolve(flags: CommonFlags): Promise<ResolvedClient> {
-  return resolveClient({
+const output = (y: Argv) => y.option("out", { type: "string", describe: "Activation directory" });
+const source = (y: Argv) =>
+  y.positional("dir", { type: "string", describe: "Local runtime source" });
+const expected = (y: Argv) =>
+  y.option("expected-version", {
+    type: "string",
+    describe: "Reviewed parent hash, or empty for the initial version",
+  });
+const pinned = (y: Argv) =>
+  y
+    .version(false)
+    .option("version", { type: "string", describe: "Exact or unambiguous published hash" });
+const cwd = (args: Args) => args.cwd ?? process.cwd();
+const local = (flags: Args) => resolveFramework({ flags, cwd: cwd(flags), prompt: null });
+const cloud = (flags: Args) =>
+  resolveClient({
     flags,
-    cwd: flags.cwd ?? process.cwd(),
-    prompt: process.stdin.isTTY ? interactivePrompt : null,
+    cwd: cwd(flags),
+    prompt: !flags.json && process.stdin.isTTY ? prompt : null,
   });
-}
-
-async function interactivePrompt(field: "server" | "token" | "org" | "repo"): Promise<string> {
-  const meta = {
-    server: { message: "dot.locker server URL", mask: false },
-    token: { message: "Auth token", mask: true },
-    org: { message: "Organization", mask: false },
-    repo: { message: "Repository", mask: false },
-  } as const;
-  const m = meta[field];
-  const res = await prompts({
-    type: m.mask ? "password" : "text",
+async function prompt(field: "server" | "org" | "repo" | "token") {
+  const response = await prompts({
+    type: field === "token" ? "password" : "text",
     name: "value",
-    message: m.message,
+    message: `Dotlocker ${field}`,
   });
-  if (typeof res.value !== "string")
-    throw new ConfigError("PLUTO_CONFIG_MISSING", `${field} not provided`, field);
-  return res.value;
+  if (!response.value) throw new ConfigError("PLUTO_CONFIG_MISSING", `missing ${field}`);
+  return response.value;
+}
+function command(
+  command: string,
+  describe: string,
+  handler: (args: Args) => Promise<unknown>,
+  configure: (y: Argv) => Argv = (y) => y,
+): CommandModule<unknown, never> {
+  return {
+    command,
+    describe,
+    builder: (y: Argv) => configure(options(y)),
+    handler: async (args: Args) => {
+      const result = await handler(args);
+      if (result !== undefined)
+        process.stdout.write(JSON.stringify(result, null, args.json ? 0 : 2) + "\n");
+    },
+  } as unknown as CommandModule<unknown, never>;
 }
 
-const initCommand: CommandModule<unknown, CommonFlags & { readonly force?: boolean }> = {
-  command: "init",
-  describe: "Write dotlocker.config.json at the workspace root",
-  builder: (y) =>
-    commonOptions(y).option("force", {
-      type: "boolean",
-      default: false,
-      describe: "Overwrite existing config file",
-    }) as Argv<CommonFlags & { force?: boolean }>,
-  handler: async (args) => {
-    const target = join(args.cwd ?? process.cwd(), "dotlocker.config.json");
-    if (existsSync(target) && !args.force) {
-      process.stderr.write(`'${target}' exists. Re-run with --force to overwrite.\n`);
-      process.exit(1);
-    }
-    const r = await resolve(args);
-    writeFileSync(
-      target,
-      JSON.stringify(
-        { server: r.server, org: r.org, repo: r.repo, runtime: r.runtime, targetDir: r.targetDir },
-        null,
-        2,
-      ) + "\n",
-      { mode: 0o644 },
-    );
-    process.stdout.write(`wrote ${target}\n`);
-  },
-};
-
-const pullCommand: CommandModule<unknown, CommonFlags & { readonly out?: string }> = {
-  command: "pull",
-  describe: "Cloud pull: fetch files for org/repo/runtime into the local target directory",
-  builder: (y) =>
-    commonOptions(y).option("out", {
-      type: "string",
-      describe: "Override target directory",
-    }) as Argv<CommonFlags & { out?: string }>,
-  handler: async (args) => {
-    const r = await resolve(args);
-    await pullFiles(r, args.out ?? r.targetDir);
-  },
-};
-
-const stageCommand: CommandModule<
-  unknown,
-  CommonFlags & { readonly dir?: string; readonly out?: string }
-> = {
-  command: "stage [dir]",
-  describe:
-    "Framework-only: stage files for the selected runtime locally without contacting dot.locker cloud",
-  builder: (y) =>
-    commonOptions(y)
-      .positional("dir", {
-        type: "string",
-        describe: "Directory to stage from (default: targetDir)",
-      })
-      .option("out", {
-        type: "string",
-        describe: "Directory to write staged files (default: same as source dir)",
-      }) as Argv<CommonFlags & { dir?: string; out?: string }>,
-  handler: async (args) => {
-    const r = await resolveFramework({ flags: args, cwd: args.cwd ?? process.cwd(), prompt: null });
-    stageFiles(r, args.dir ?? r.targetDir, args.out ?? r.targetDir);
-  },
-};
-
-const syncCommand: CommandModule<unknown, CommonFlags & { readonly out?: string }> = {
-  command: "sync",
-  describe:
-    "Cloud sync: pull every repo/runtime file visible to this token into runtime directories",
-  builder: (y) =>
-    commonOptions(y).option("out", {
-      type: "string",
-      describe: "Override target directory",
-    }) as Argv<CommonFlags & { out?: string }>,
-  handler: async (args) => {
-    const r = await resolve(args);
-    await syncFiles(r, args.out ?? r.targetDir);
-  },
-};
-
-const execCommand: CommandModule<unknown, CommonFlags> = {
-  command: "exec",
-  describe: "Pull files, then exec a command",
-  builder: (y) => commonOptions(y),
-  handler: async (args) => {
-    const rest = args._.map(String).filter((a) => a !== "exec");
-    const [bin, ...rest2] = rest;
-    if (!bin) {
-      process.stderr.write("usage: dotlocker exec -- <command> [args...]\n");
-      process.exit(2);
-    }
-    const r = await resolve(args);
-    await pullFiles(r, r.targetDir);
-    const child = spawn(bin, rest2, { env: process.env, stdio: "inherit" });
-    child.on("exit", (code) => process.exit(code ?? 1));
-  },
-};
-
-const pushCommand: CommandModule<unknown, CommonFlags & { readonly dir?: string }> = {
-  command: "push [dir]",
-  describe: "Upload every file in the local target directory for org/repo/runtime",
-  builder: (y) =>
-    commonOptions(y).positional("dir", {
-      type: "string",
-      describe: "Directory to upload (default: targetDir)",
-    }) as Argv<CommonFlags & { dir?: string }>,
-  handler: async (args) => {
-    const r = await resolve(args);
-    const dir = args.dir ?? r.targetDir;
-    const files = listRuntimeFiles(dir, r);
-    if (files.length === 0)
-      throw new PlutoError(
-        "PLUTO_NOT_FOUND",
-        `no files to upload in ${dir} for runtime '${r.runtime}'`,
-        404,
-      );
-    const client = new PlutoClient({ server: r.server, token: r.token });
-    const expectedParentHash = (await client.runtimeHead(r.org, r.repo, r.runtime))?.hash ?? null;
-    const manifest: Array<{ path: string; sha256: string; size: number }> = [];
-    for (const file of files) {
-      const body = readFileSync(join(dir, file.localRel));
-      const sha256 = createHash("sha256").update(body).digest("hex");
-      await client.putRuntimeObject(r.org, r.repo, r.runtime, sha256, body);
-      manifest.push({ path: file.remoteRel, sha256, size: body.length });
-      process.stdout.write(`staged ${file.localRel} -> ${sha256.slice(0, 12)}\n`);
-    }
-    const committed = await client.commitRuntime(
-      r.org,
-      r.repo,
-      r.runtime,
-      manifest,
-      expectedParentHash,
-    );
-    process.stdout.write(
-      committed.created
-        ? `created runtime version ${committed.version.shortHash} (${committed.version.hash})\n`
-        : `runtime unchanged at ${committed.version.shortHash}\n`,
-    );
-    process.stdout.write(`uploaded ${files.length} file(s) from ${dir} for runtime ${r.runtime}\n`);
-  },
-};
-
-const versionsCommand: CommandModule<unknown, CommonFlags> = {
-  command: "versions",
-  describe: "List content-addressed versions for org/repo/runtime",
-  builder: (y) => commonOptions(y),
-  handler: async (args) => {
-    const r = await resolve(args);
-    const client = new PlutoClient({ server: r.server, token: r.token });
-    const versions = await client.runtimeVersions(r.org, r.repo, r.runtime);
-    for (const version of versions) {
-      process.stdout.write(
-        `${version.shortHash} ${version.hash} parent=${version.parentHash?.slice(0, 12) ?? "-"} files=${version.files.length} ${new Date(version.createdAt).toISOString()}\n`,
-      );
-    }
-  },
-};
-
-const loginCommand: CommandModule<
-  unknown,
-  CommonFlags & { readonly email?: string; readonly password?: string; readonly totp?: string }
-> = {
-  command: "login",
-  describe: "Login with email/password and print a short-lived token",
-  builder: (y) =>
-    commonOptions(y)
-      .option("email", { type: "string", describe: "User email" })
-      .option("password", { type: "string", describe: "User password" })
-      .option("totp", { type: "string", describe: "TOTP code when MFA is enabled" }) as Argv<
-      CommonFlags & { email?: string; password?: string; totp?: string }
-    >,
-  handler: async (args) => {
-    const server = args.server ?? process.env.DOTLOCKER_SERVER ?? process.env.PLUTO_SERVER;
-    const org = args.org ?? process.env.DOTLOCKER_ORG ?? process.env.PLUTO_ORG;
-    const email = args.email ?? process.env.DOTLOCKER_EMAIL ?? process.env.PLUTO_EMAIL;
-    const password = args.password ?? process.env.DOTLOCKER_PASSWORD ?? process.env.PLUTO_PASSWORD;
-    if (!server || !org || !email || !password)
-      throw new ConfigError(
-        "PLUTO_CONFIG_MISSING",
-        "login requires --server/DOTLOCKER_SERVER, --org/DOTLOCKER_ORG, --email/DOTLOCKER_EMAIL, and --password/DOTLOCKER_PASSWORD",
-      );
-    const client = new PlutoClient({ server, token: "" });
-    const res = await client.login(
-      email,
-      password,
-      org,
-      args.totp ?? process.env.DOTLOCKER_TOTP ?? process.env.PLUTO_TOTP,
-    );
-    process.stdout.write(`${res.token}\n`);
-  },
-};
-
-const capabilitiesCommand: CommandModule<unknown, CommonFlags> = {
-  command: "capabilities",
-  describe: "Print server health and client runtime capabilities",
-  builder: (y) => commonOptions(y),
-  handler: async (args) => {
-    const r = await resolve(args);
-    const client = new PlutoClient({ server: r.server, token: r.token });
-    const health = await client.health();
-    process.stdout.write(
-      `${JSON.stringify(
-        {
-          server: r.server,
-          healthy: health.ok,
-          version: health.version,
-          runtime: { org: r.org, repo: r.repo, name: r.runtime },
-          operations: ["pull", "push", "versions", "sync", "exec"],
-        },
-        null,
-        2,
-      )}\n`,
-    );
-  },
-};
-
-const statusCommand: CommandModule<unknown, CommonFlags> = {
-  command: "status",
-  describe: "Print resolved config + server reachability",
-  builder: (y) => commonOptions(y),
-  handler: async (args) => {
-    const r = await resolve(args);
-    const maskedToken =
-      r.token.length > 12 ? r.token.slice(0, 4) + "***" + r.token.slice(-4) : "***";
-    process.stdout.write(
-      [
-        `server     ${r.server}    (${r.sources.server})`,
-        `org        ${r.org}        (${r.sources.org})`,
-        `repo       ${r.repo}        (${r.sources.repo})`,
-        `runtime    ${r.runtime}        (${r.sources.runtime})`,
-        `targetDir  ${r.targetDir}        (${r.sources.targetDir})`,
-        `token      ${maskedToken}         (${r.sources.token})`,
-        "",
-      ].join("\n"),
-    );
-    const client = new PlutoClient({ server: r.server, token: r.token });
-    const h = await client.health();
-    process.stdout.write(`health     ok=${h.ok} version=${h.version}\n`);
-  },
-};
-
-export const clientCommands: ReadonlyArray<CommandModule<unknown, never>> = [
-  capabilitiesCommand as unknown as CommandModule<unknown, never>,
-  loginCommand as unknown as CommandModule<unknown, never>,
-  initCommand as unknown as CommandModule<unknown, never>,
-  pullCommand as unknown as CommandModule<unknown, never>,
-  syncCommand as unknown as CommandModule<unknown, never>,
-  execCommand as unknown as CommandModule<unknown, never>,
-  pushCommand as unknown as CommandModule<unknown, never>,
-  versionsCommand as unknown as CommandModule<unknown, never>,
-  stageCommand as unknown as CommandModule<unknown, never>,
-  statusCommand as unknown as CommandModule<unknown, never>,
-];
-
-async function pullFiles(r: ResolvedClient, targetDir: string): Promise<void> {
-  const client = new PlutoClient({ server: r.server, token: r.token });
-  const manifest = await client.resolve(r.org, r.repo, r.runtime);
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const pulled: Array<{ readonly path: string; readonly bytes: number }> = [];
-  for (const file of manifest.files) {
-    const rel = relativePrefix(r, file);
-    if (rel === null) continue;
-    const outPath = join(targetDir, rel);
-    const body = await client.getFile(file);
-    mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
-    writeFileSync(outPath, body, { mode: 0o600 });
-    pulled.push({ path: rel, bytes: body.length });
-    process.stdout.write(`wrote ${outPath}\n`);
-  }
-  writeDetails(targetDir, r, pulled, "pull");
-  process.stdout.write(`pulled ${pulled.length} file(s) into ${targetDir}\n`);
+/** An allowlist, not a blacklist of today's transport credential names. */
+export function applicationEnvironment(r: ResolvedClient, env = process.env): NodeJS.ProcessEnv {
+  const child: NodeJS.ProcessEnv = {};
+  for (const key of ["PATH", "LANG", "TERM", "TZ", "LC_ALL", "SYSTEMROOT", "TMPDIR", "NODE_ENV"])
+    if (env[key]) child[key] = env[key];
+  child.DOTLOCKER_RUNTIME = r.runtime;
+  child.ENVX_RUNTIME = r.runtime;
+  if (r.managed) child.ENVX_ENV = r.runtime;
+  if (r.managed) child.ENVX_DIR = runtimeTarget(r);
+  return child;
+}
+async function exec(args: Args) {
+  const [bin, ...argv] = args["--"] ?? args._.slice(1).map(String);
+  if (!bin)
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "usage: dotlocker exec -- <command> [args...]");
+  const r = await cloud(args);
+  const prepared = await pullFiles(r, undefined, args.version);
+  if (r.managed) preparedRuntime(r, prepared.hash);
+  process.exitCode = await new Promise<number>((done, fail) => {
+    const child = spawn(bin, argv, { env: applicationEnvironment(r), stdio: "inherit" });
+    child.once("error", fail);
+    child.once("exit", (code) => done(code ?? 1));
+  });
 }
 
-async function syncFiles(r: ResolvedClient, targetDir: string): Promise<void> {
-  const client = new PlutoClient({ server: r.server, token: r.token });
-  const manifest = await client.resolve(r.org, r.repo, null);
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const synced: Array<{ readonly path: string; readonly bytes: number }> = [];
-  const prefix = `${r.org}/${r.repo}/`;
-  for (const file of manifest.files) {
-    if (!file.startsWith(prefix)) continue;
-    const rel = file.slice(prefix.length);
-    const body = await client.getFile(file);
-    const outPath = join(targetDir, rel);
-    mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
-    writeFileSync(outPath, body, { mode: 0o600 });
-    synced.push({ path: rel, bytes: body.length });
-    process.stdout.write(`synced ${outPath}\n`);
-  }
-  writeDetails(targetDir, r, synced, "sync");
-  process.stdout.write(`synced ${synced.length} file(s) into ${targetDir}\n`);
-}
-
-function stageFiles(r: ResolvedFramework, sourceDir: string, targetDir: string): void {
-  const files = listRuntimeFiles(sourceDir, r);
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const staged: Array<{ readonly path: string; readonly bytes: number }> = [];
-  for (const file of files) {
-    const body = readFileSync(join(sourceDir, file.localRel));
-    const outPath = join(targetDir, file.remoteRel);
-    mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
-    writeFileSync(outPath, body, { mode: 0o600 });
-    staged.push({ path: file.remoteRel, bytes: body.length });
-    process.stdout.write(`staged ${file.localRel} -> ${outPath}\n`);
-  }
-  writeDetails(targetDir, r, staged, "stage");
-  process.stdout.write(
-    `staged ${files.length} file(s) for runtime ${r.runtime} into ${targetDir}\n`,
-  );
-}
-
-function storagePrefix(r: Pick<ResolvedFramework, "org" | "repo" | "runtime">): string {
-  return `${r.org}/${r.repo}/${r.runtime}`;
-}
-
-function relativePrefix(
-  r: Pick<ResolvedFramework, "org" | "repo" | "runtime">,
-  storage: string,
-): string | null {
-  const prefix = `${storagePrefix(r)}/`;
-  if (!storage.startsWith(prefix)) return null;
-  return storage.slice(prefix.length);
-}
-
-interface RuntimeFile {
-  readonly localRel: string;
-  readonly remoteRel: string;
-  readonly specificity: number;
-}
-
-const DETAILS_FILE = "locker-details.json";
-
-function listRuntimeFiles(
-  root: string,
-  r: Pick<ResolvedFramework, "runtime" | "runtimeNames">,
-): readonly RuntimeFile[] {
-  const all = listLocalFiles(root).filter((rel) => rel !== DETAILS_FILE);
-  const mapped = new Map<string, RuntimeFile>();
-  for (const localRel of all) {
-    const candidate = runtimeRelativeForLocal(localRel, r);
-    if (!candidate) continue;
-    const existing = mapped.get(candidate.remoteRel);
-    if (existing) {
-      if (existing.specificity === candidate.specificity) {
-        throw new PlutoError(
-          "PLUTO_CONFIG_INVALID",
-          `runtime file collision for '${candidate.remoteRel}': '${existing.localRel}' and '${candidate.localRel}' both map to the same remote path`,
-          400,
-        );
-      }
-      if (existing.specificity > candidate.specificity) continue;
-    }
-    mapped.set(candidate.remoteRel, candidate);
-  }
-  return Array.from(mapped.values()).sort((a, b) => a.remoteRel.localeCompare(b.remoteRel));
-}
-
-function runtimeRelativeForLocal(
-  localRel: string,
-  r: Pick<ResolvedFramework, "runtime" | "runtimeNames">,
-): RuntimeFile | null {
-  const parts = localRel.split("/");
-  if (parts[0] === r.runtime) {
-    return parts.length > 1
-      ? { localRel, remoteRel: parts.slice(1).join("/"), specificity: 3 }
-      : null;
-  }
-  if (parts.length === 1) {
-    if (localRel.startsWith(`${r.runtime}.`)) {
-      return { localRel, remoteRel: localRel.slice(r.runtime.length + 1), specificity: 3 };
-    }
-    if (localRel.endsWith(`.${r.runtime}`)) {
-      return { localRel, remoteRel: localRel.slice(0, -(r.runtime.length + 1)), specificity: 3 };
-    }
-    for (const runtimeName of r.runtimeNames) {
-      if (runtimeName === r.runtime) continue;
-      if (localRel.startsWith(`${runtimeName}.`) || localRel.endsWith(`.${runtimeName}`))
-        return null;
-    }
-  }
-  if (r.runtimeNames.includes(parts[0])) return null;
-  return { localRel, remoteRel: localRel, specificity: 1 };
-}
-
-function listLocalFiles(root: string): string[] {
-  const out: string[] = [];
-  function walk(dir: string): void {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const abs = join(dir, entry.name);
-      if (entry.isDirectory()) walk(abs);
-      else if (entry.isFile()) out.push(relative(root, abs).split("\\").join("/"));
-    }
-  }
-  if (!existsSync(root) || !statSync(root).isDirectory()) return [];
-  walk(root);
-  return out.sort();
-}
-
-function writeDetails(
-  targetDir: string,
-  r: ResolvedFramework,
-  files: readonly { readonly path: string; readonly bytes: number }[],
-  mode: "pull" | "sync" | "stage",
-): void {
-  const updatedAt = new Date().toISOString();
-  const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
-  const cloudGenerated = mode === "pull" || mode === "sync";
-  const body = {
-    mode,
-    cloudGenerated,
-    updatedAt,
-    pulledAt: mode === "pull" ? updatedAt : null,
-    syncedAt: mode === "sync" ? updatedAt : null,
-    stagedAt: mode === "stage" ? updatedAt : null,
-    lastUpdated: updatedAt,
-    ...(cloudGenerated ? { username: currentUser() } : {}),
+async function init(args: Args) {
+  const root = resolve(cwd(args));
+  const managed = args.profile === "sandblocks";
+  if (args.profile && !["sandblocks", "local"].includes(args.profile))
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "unknown profile");
+  // Do not execute or select a runtime from an existing repository config on re-init.
+  if (
+    managed &&
+    (discoverConfigFile({ cwd: root }) ||
+      lstatSync(join(root, "config/dotlocker-runtime.json"), { throwIfNoEntry: false }))
+  )
+    throw new ConflictError("repository configuration already exists");
+  const r = await local(args);
+  runtimePrefix(r);
+  const server = r.server ? safeServer(r.server) : undefined;
+  if (managed && (!server || r.sources.org === "default" || r.sources.repo === "default"))
+    throw new ConfigError("PLUTO_CONFIG_MISSING", "set server, org and repo for Sandblocks");
+  const targetDir = args.targetDir ?? ".locker";
+  const mapping = { development: "dev", preview: "preview", production: "prod" };
+  const config = {
+    server,
     org: r.org,
     repo: r.repo,
-    runtime: r.runtime,
     targetDir,
-    server: r.server ?? null,
-    cloud: cloudGenerated,
-    fileCount: files.length,
-    totalBytes,
-    files,
+    ...(managed
+      ? { profile: "sandblocks", runtimeMap: mapping, required: [] }
+      : { runtime: r.runtime }),
   };
-  writeFileSync(join(targetDir, DETAILS_FILE), JSON.stringify(body, null, 2) + "\n", {
-    mode: 0o600,
-  });
+  const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+  const files: Record<string, string> = managed
+    ? {
+        "config/dotlocker.config.ts": `export default ${json(config)}`,
+        "config/dotlocker-runtime.json": json({
+          config: "config/dotlocker.config.ts",
+          layout: "directory",
+          file: ".env",
+          cascade: false,
+          autoDetect: false,
+          override: false,
+          prepare: "dotlocker pull --config config/dotlocker.config.ts --version <approved-hash>",
+          start: "rune start",
+          cache: false,
+        }),
+      }
+    : { "dotlocker.config.json": json(config) };
+  const paths = Object.keys(files);
+  for (const path of paths) {
+    const abs = join(root, path);
+    const entry = lstatSync(abs, { throwIfNoEntry: false });
+    if (
+      lstatSync(dirname(abs), { throwIfNoEntry: false })?.isSymbolicLink() ||
+      (entry && (managed || !args.force || !entry.isFile() || entry.nlink !== 1))
+    )
+      throw new ConflictError("configuration already exists or path is unsafe");
+  }
+  if (!args.dryRun)
+    for (const path of paths) {
+      const abs = join(root, path);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, files[path], { mode: 0o644, flag: !managed && args.force ? "w" : "wx" });
+    }
+  return { paths, created: !args.dryRun, config };
 }
-
-function currentUser(): string {
-  return (
-    process.env.DOTLOCKER_USER ??
-    process.env.PLUTO_USER ??
-    process.env.GIT_AUTHOR_EMAIL ??
-    process.env.USER ??
-    process.env.USERNAME ??
-    "unknown"
+async function status(args: Args) {
+  return runtimeStatus(await cloud(args));
+}
+async function plan(args: Args) {
+  const r = await cloud(args);
+  const files = prepareLocal(r, args.dir);
+  const head = await new PlutoClient(r).runtimeHead(r.org, r.repo, r.runtime);
+  const before = head ? verifyManifest(r, head) : [];
+  const treeHash = createHash("sha256").update(treePreimage(files)).digest("hex");
+  return {
+    namespace: runtimePrefix(r),
+    expectedVersion: head?.hash ?? "empty",
+    treeHash,
+    ...diffManifests(before, files),
+  };
+}
+async function diff(args: Args) {
+  return compareReleases(await cloud(args), args.from!, args.to!);
+}
+async function rollback(args: Args) {
+  const r = await cloud(args);
+  const client = new PlutoClient(r);
+  if (!args.expectedVersion)
+    throw new ConfigError("PLUTO_CONFIG_MISSING", "rollback requires --expected-version");
+  const versions = await client.runtimeVersions(r.org, r.repo, r.runtime);
+  const prior = resolveVersion(versions, args.ref!);
+  const parent = resolveVersion(versions, args.expectedVersion);
+  const files = verifyManifest(r, prior);
+  verifyManifest(r, parent);
+  if (r.managed && (files.length !== 1 || files[0].path !== ".env"))
+    throw new ConflictError("not a managed snapshot");
+  const { created, version } = await client.commitRuntime(
+    r.org,
+    r.repo,
+    r.runtime,
+    files,
+    parent.hash,
+    prior.hash,
   );
+  verifyManifest(r, version);
+  if (created && version.parentHash !== parent.hash)
+    throw new ConflictError("invalid restore parent");
+  return { created, hash: version.hash, restoredFrom: prior.hash };
+}
+async function login(args: Args) {
+  const server = args.server ?? process.env.DOTLOCKER_SERVER ?? process.env.PLUTO_SERVER;
+  const org = args.org ?? process.env.DOTLOCKER_ORG ?? process.env.PLUTO_ORG;
+  const email = args.email ?? process.env.DOTLOCKER_EMAIL ?? process.env.PLUTO_EMAIL;
+  const password = process.env.DOTLOCKER_PASSWORD ?? process.env.PLUTO_PASSWORD;
+  if (!email || !org || !password || !server)
+    throw new ConfigError(
+      "PLUTO_CONFIG_MISSING",
+      "legacy login requires server, org, email and a password binding",
+    );
+  // Check the descriptor contract before sending any credentials.
+  requirePrivateOutput(process.env.DOTLOCKER_LOGIN_FD, fstatSync, process.getuid?.());
+  const result = await new PlutoClient({ server, token: "" }).login(
+    email,
+    password,
+    org,
+    process.env.DOTLOCKER_TOTP ?? process.env.PLUTO_TOTP,
+  );
+  if (typeof result?.token !== "string" || !result.token || !Number.isSafeInteger(result.expiresAt))
+    throw new ConflictError("invalid login response");
+  writeFileSync(3, result.token);
+  return { expiresAt: result.expiresAt };
 }
 
-// #endregion ------------------------------------------------
+export const clientCommands: ReadonlyArray<CommandModule<unknown, never>> = [
+  command("init", "Create repository configuration without credentials", init, (y) =>
+    y
+      .option("profile", { type: "string" })
+      .option("force", { type: "boolean" })
+      .option("dry-run", { type: "boolean" }),
+  ),
+  command(
+    "stage [dir]",
+    "Validate and stage local runtime files offline",
+    async (args) => stageFiles(await local(args), args.dir, args.out),
+    (y) => source(output(y)),
+  ),
+  command(
+    "pull",
+    "Activate one verified published snapshot",
+    async (args) => pullFiles(await cloud(args), args.out, args.version),
+    (y) => pinned(output(y)),
+  ),
+  command(
+    "sync",
+    "Activate authorized published runtimes (managed: one only)",
+    async (args) => syncFiles(await cloud(args), args.out),
+    output,
+  ),
+  command("exec", "Prepare then run a command without transport credentials", exec, pinned),
+  command(
+    "push [dir]",
+    "Validate, stage and publish with a reviewed parent",
+    async (args) => pushFiles(await cloud(args), args.dir, args.expectedVersion),
+    (y) => expected(source(y)),
+  ),
+  command("plan [dir]", "Read-only manifest comparison against the published head", plan, source),
+  command(
+    "diff <from> <to>",
+    "Compare published manifests without downloading contents",
+    diff,
+    (y) => y.positional("from", { type: "string" }).positional("to", { type: "string" }),
+  ),
+  command("rollback <ref>", "Append a restore, without changing deployment routes", rollback, (y) =>
+    expected(y).positional("ref", { type: "string" }),
+  ),
+  command("versions", "List authorized published history", async (args) =>
+    versionSummaries(await cloud(args)),
+  ),
+  command("drift", "Compare the prepared candidate with observed process evidence", async (args) =>
+    runtimeDrift(await cloud(args)),
+  ),
+  command("login", "Legacy login to private descriptor 3", login, (y) =>
+    y.option("email", { type: "string" }),
+  ),
+  command("status", "Show redacted runtime status", status),
+  command("capabilities", "Probe health and manifest authorization", status),
+  command(
+    "setup <integration>",
+    "Preview read-only integration permissions and configuration",
+    async (args) => runtimeSetup(await cloud(args), args.integration!),
+    (y) => y.positional("integration", { type: "string", choices: integrations }),
+  ),
+  command(
+    "doctor",
+    "Diagnose local runtime selection and missing bindings",
+    async (args) => {
+      const r = await local(args);
+      return {
+        ...diagnoseRuntime(r),
+        target: runtimeTarget(r),
+        required: r.required,
+        schema: args.inspectPrepared ? inspectPreparedSchema(r) : undefined,
+      };
+    },
+    (y) =>
+      y.option("inspect-prepared", {
+        type: "boolean",
+        describe: "Report managed .env policy and required names locally without decrypting",
+      }),
+  ),
+];
+
+export function commandFailure(error: unknown) {
+  const status = error instanceof PlutoError ? error.status : 500;
+  const code =
+    error instanceof PlutoError
+      ? error.code.replace(/^PLUTO_/, "DOTLOCKER_")
+      : "DOTLOCKER_REQUEST_FAILED";
+  return {
+    code,
+    exitCode:
+      status === 409
+        ? 4
+        : status === 401 || status === 403
+          ? 3
+          : status === 0 || status === 400
+            ? 2
+            : 1,
+  };
+}

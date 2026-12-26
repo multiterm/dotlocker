@@ -1,11 +1,11 @@
 # dot.locker product and platform roadmap
 
-This document captures the next architecture and dashboard work after content-addressed runtime versions. Priorities are ordered by correctness and operational risk, not visual impact.
+This is a product backlog, not a release record. [Local verification](workspace-lifecycle.md) covers Node 22 and 25, disposable PostgreSQL 16 and MinIO. The actual deployment image and storage provider, production app-scoped authority, authenticated candidate evidence, migration rehearsal and owner approval remain separate prerequisites.
 
 ## Current foundation
 
-- Organization/repository/runtime scoped files and API keys.
-- Organization-wide API keys using `<org>/**` read and write scopes.
+- Organization/repository/runtime isolation, separate read and write grants and an explicit managed ciphertext-only policy.
+- Scoped human sessions require prebound verified subjects and current Keyname and Tenancy checks. Project keys use a separate online verifier and local project policy. Standalone keys are not scoped credentials.
 - SHA-256 runtime trees with 64-character long hashes, 12-character short hashes, parent links, immutable manifests, and deduplicated blobs.
 - Runtime history API and `dotlocker versions`.
 - Staged content-addressed object uploads, atomic committed-head reads, and compare-and-swap pushes.
@@ -15,28 +15,28 @@ This document captures the next architecture and dashboard work after content-ad
 
 ### Atomic staged pushes — implemented
 
-Objects upload without changing the visible runtime, the server validates the complete manifest, and commit atomically compare-and-swaps the runtime head. Pulls resolve through committed heads. Interrupted uploads remain unreachable and will be handled by garbage collection.
+Objects stage without changing the visible runtime. The server validates the complete manifest and compare-and-swaps the head. Pulls pin a published manifest. Draft edits and projection repair do not publish. Interrupted uploads remain outside published history; retention is preview-only. Verify concurrent writers and recovery on disposable PostgreSQL and S3 before rollout.
 
 ### Historical pull, checkout, and rollback
 
 - `dotlocker pull --version <hash>` reads an immutable tree without changing its head.
-- `dotlocker rollback <hash>` appends a new version whose tree matches the selected historical version.
+- `dotlocker rollback <hash> --expected-version <parent>` appends a restore with `restoredFrom` when the selected tree differs.
 - API endpoints resolve version manifests and versioned file bytes.
 - Rollback never deletes history or moves a head backward invisibly.
 
 ### Optimistic concurrency — protocol implemented
 
-Pushes include the parent hash observed before staging. If another writer moves the head, the server returns `409 DOTLOCKER_CONFLICT` with expected and current hashes. A future explicit `--expected-version` flag will support deployment policy and scripting use cases.
+`plan` reports the parent for `push --expected-version` (`empty` for a first write). Publication requires an explicit parent hash or null on the wire. Stale parents return HTTP 409; the CLI maps a conflict to exit code 4. A restore appends to history rather than moving a deployment route.
 
 ### Hash reference resolution
 
-Accept full hashes and unique short prefixes. Require a safe minimum prefix, reject ambiguous references, and return canonical long and short hashes in every response.
+Clients resolve unique 4–64 character lowercase hex references against authorized history and reject ambiguous or unknown references. Keep full hashes in reviews and deployment records; 12-character display hashes are not identity.
 
 ## P1 — lifecycle and policy
 
 ### Object garbage collection and retention
 
-Add mark-and-sweep GC over blobs, staged uploads, and immutable manifests. Support dry-run, grace periods, per-repository retention, “latest N,” and “younger than N days.” Never delete an object reachable from a head or retained tag.
+[Read-only retention preview](OPERATIONS.md) counts expired upload and deleted-draft candidates after a grace period. It protects all immutable history across organizations, including deployment and rollback references. There is no deletion path. Selective per-repository retention, tag and running-deployment evidence, safe concurrent revalidation and independently reviewed cleanup remain future work.
 
 ### First-class key policies
 
@@ -44,7 +44,7 @@ Represent all repositories, selected repositories, all runtimes, and selected ru
 
 ### Key rotation and hygiene
 
-Provide overlap-based rotation, `lastUsedAt`, last source, stale-key warnings, non-expiring-key warnings, and one-click revoke after migration. Require explicit confirmation for organization-wide write keys and consider forbidding non-expiring global write keys.
+Standalone key and grant changes require confirmation for broad writes. The dashboard has expiry/rotation reminders and read-only presets. Scoped write requests are time-bounded review notices, not expiring grants. Outstanding: owner-reviewed grant lifecycle, last-use evidence, overlap rotation and non-expiring-key policy.
 
 ### Commit metadata
 
@@ -52,11 +52,11 @@ Capture message, actor, dot.locker client version, source Git SHA, CI provider/j
 
 ### Diff API and CLI
 
-`dotlocker diff <a> <b>` reports added, modified, and deleted files using manifests without downloading bytes. The dashboard should render the same API.
+CLI, SDK, dashboard and read-only MCP compare manifest paths without fetching bytes. Retain parity as filters and pagination evolve.
 
 ### Tags, channels, and protected runtimes
 
-Keep mutable runtime heads and add immutable tags. Protected runtimes can require an approval, signed source, or CI identity before head updates.
+Server-side [protected releases](OPERATIONS.md#protected-publication) bind a reviewed tree, parent, source, actor and deadline. Empty approvals freeze publication. History can show prepared and running evidence through the [optional signed file reader](SANDBLOCKS-DEPLOYMENT.md#optional-signed-file-reader) or an authenticated embedding. Collector rollout, replay controls, tags, signed snapshots, review lifecycle and production process attestation remain open.
 
 ### Signed versions
 
@@ -70,11 +70,11 @@ Provide an organization-admin event stream for authentication, API-key lifecycle
 
 ### Webhooks
 
-Manage signed organization webhook endpoints from Settings. Initial events cover audit events and runtime versions. Production completion requires retries with exponential backoff, idempotent delivery IDs, replay, dead-letter handling, endpoint health, secret rotation, SSRF controls, delivery retention, and test delivery.
+Settings provides endpoint administration, attempt diagnostics and confirmed replay. Local worker tests exercise durable audit subscriptions, destination pins, bounded retries, stable IDs, dead letters and shutdown. See [operations](OPERATIONS.md). PostgreSQL qualification, worker health and capacity evidence, secret rotation, delivery retention, test delivery and an authorized deployment remain open.
 
 ### Integrations
 
-Provide a dedicated integrations catalog for GitHub Actions, GitLab CI, Kubernetes, Docker, Terraform, MCP, and generic webhooks. Integrations should compile to least-privilege API-key and webhook policies rather than becoming a parallel authorization system.
+The catalog and `dotlocker setup` share read-only previews, required grants and pinned preparation guidance for Sandblocks, EnvX, Rune, GitHub Actions, Docker and Kubernetes. MCP requires metadata only and exposes diagnostics, authorized paths, health, history, comparison and drift over stdio. `doctor --inspect-prepared` checks structural policy and required names locally; the storage dashboard compares projection paths rather than unpublished drafts. Live consumer qualification and automated remediation remain separate work. A preview does not provision access.
 
 ### Keypost-aligned dashboard system
 
@@ -96,12 +96,10 @@ Expose metrics for push latency, compare-and-swap conflicts, deduplication ratio
 
 ## Delivery sequence
 
-1. Dashboard shell, page headers, Settings sidebar, admin logs, webhook management, and integrations catalog.
-2. Atomic staged push and optimistic concurrency.
-3. Historical reads, rollback, hash resolution, and diffs.
-4. Webhook retries/replay and expanded audit coverage.
-5. Key policies/rotation and repository/runtime policy records.
-6. GC, retention, quotas, signing, tags, and protected runtime approvals.
+1. Keep the local Node 22 and storage gates green while qualifying grouped dependency upgrades, completing shared UI coverage and verifying packed consumers independently. Repeat recovery checks on the approved target stack.
+2. Resolve application registration, authority protocol and legacy ownership with the identity and product owners. Verify worker, migration and rollback prerequisites independently.
+3. With separate authority, verify effective development configuration, routed authentication and process evidence before considering preview. No stable promotion is implied.
+4. Extend policy lifecycle, observability, quotas, signing and tags. Keep destructive cleanup outside the read-only retention workflow.
 
 ## Security requirements
 

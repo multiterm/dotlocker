@@ -119,8 +119,7 @@ export function verifyTotpForUser(db: DB, emailInput: string, code: string): boo
   const row = db
     .prepare("SELECT totp_secret FROM users WHERE email = ?")
     .get(emailInput.toLowerCase()) as { totp_secret: string | null } | undefined;
-  if (!row?.totp_secret || !/^\d{6}$/.test(code)) return false;
-  return verifyTotp(row.totp_secret, code);
+  return verifyTotp(row?.totp_secret, code);
 }
 
 interface UserRow {
@@ -138,9 +137,20 @@ function rowToUser(row: UserRow): UserRecord {
   };
 }
 
-function verifyTotp(secret: string, code: string, now = Date.now()): boolean {
+export function verifyTotp(
+  secret: string | undefined | null,
+  code: string,
+  now = Date.now(),
+): boolean {
+  if (!secret || typeof code !== "string" || !/^\d{6}$/.test(code)) return false;
   const step = Math.floor(now / 30_000);
-  for (const offset of [-1, 0, 1]) if (totp(secret, step + offset) === code) return true;
+  for (const offset of [-1, 0, 1]) {
+    if (
+      step + offset >= 0 &&
+      timingSafeEqual(Buffer.from(totp(secret, step + offset)), Buffer.from(code))
+    )
+      return true;
+  }
   return false;
 }
 

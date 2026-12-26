@@ -1,11 +1,28 @@
 const messages: Record<string, { message: string; action?: string }> = {
+  PLUTO_CONFLICT: {
+    message: "The draft or published revision changed, or its bytes could not be verified.",
+    action: "Refresh and review the changes before trying again.",
+  },
+  PLUTO_INVALID_PATH: {
+    message: "This path or file did not pass the transfer policy.",
+    action: "Check the path and encrypt configuration locally. Never upload private keys.",
+  },
   PLUTO_NOT_FOUND: {
-    message: "Your Keyname identity has not been provisioned in this Dotlocker workspace.",
-    action: "Ask an organization administrator to provision your verified Keyname email.",
+    message: "The requested resource was not found.",
+    action: "Check your selected organization and project.",
   },
   PLUTO_FORBIDDEN: {
     message: "You do not have access to this organization, repository, or runtime.",
-    action: "Request a scoped grant from an organization administrator.",
+    action:
+      "Ask an administrator to check Dotlocker membership, your identity binding and resource grants.",
+  },
+  PLUTO_SERVER_UNREACHABLE: {
+    message: "Dotlocker could not confirm your access.",
+    action: "Ask an operator to check the identity and application bindings.",
+  },
+  PLUTO_INVALID_TOKEN: {
+    message: "Your sign-in is no longer valid.",
+    action: "Sign in with Keyname again.",
   },
   PLUTO_UNAUTHORIZED: {
     message: "Your Dotlocker session is missing or no longer valid.",

@@ -74,55 +74,40 @@ describe("validateScopes", () => {
 
   it("rejects invalid access verb", () => {
     expect(() =>
-      validateScopes(
-        [{ path: "acme/**", access: "delete" as unknown as "read" }],
-        "acme",
-      ),
+      validateScopes([{ path: "acme/**", access: "delete" as unknown as "read" }], "acme"),
     ).toThrow(InvalidScopeError);
   });
 });
 
 describe("scopeMatches", () => {
   it("matches exact path", () => {
-    expect(
-      scopeMatches("acme/api/.env.prod", "read", "acme/api/.env.prod", "read"),
-    ).toBe(true);
+    expect(scopeMatches("acme/api/.env.prod", "read", "acme/api/.env.prod", "read")).toBe(true);
   });
 
   it("rejects on access mismatch", () => {
-    expect(
-      scopeMatches("acme/api/.env.prod", "read", "acme/api/.env.prod", "write"),
-    ).toBe(false);
+    expect(scopeMatches("acme/api/.env.prod", "read", "acme/api/.env.prod", "write")).toBe(false);
   });
 
   it("matches * to single segment", () => {
-    expect(
-      scopeMatches("acme/*/.env.prod", "read", "acme/api/.env.prod", "read"),
-    ).toBe(true);
+    expect(scopeMatches("acme/*/.env.prod", "read", "acme/api/.env.prod", "read")).toBe(true);
   });
 
   it("does not match * to multiple segments", () => {
-    expect(
-      scopeMatches("acme/*/.env.prod", "read", "acme/team/api/.env.prod", "read"),
-    ).toBe(false);
+    expect(scopeMatches("acme/*/.env.prod", "read", "acme/team/api/.env.prod", "read")).toBe(false);
   });
 
   it("matches ** to deep paths", () => {
-    expect(
-      scopeMatches("acme/payments/**", "read", "acme/payments/api/v2/.env.prod", "read"),
-    ).toBe(true);
+    expect(scopeMatches("acme/payments/**", "read", "acme/payments/api/v2/.env.prod", "read")).toBe(
+      true,
+    );
   });
 
   it("rejects ** crossing org boundary", () => {
-    expect(
-      scopeMatches("acme/**", "read", "evil/api/.env.prod", "read"),
-    ).toBe(false);
+    expect(scopeMatches("acme/**", "read", "evil/api/.env.prod", "read")).toBe(false);
   });
 
   it("does not match shorter path", () => {
-    expect(
-      scopeMatches("acme/api/.env.prod", "read", "acme/api", "read"),
-    ).toBe(false);
+    expect(scopeMatches("acme/api/.env.prod", "read", "acme/api", "read")).toBe(false);
   });
 });
 

@@ -1,334 +1,81 @@
-# dot.locker — Encrypted env-file delivery server
+# Dotlocker runtime configuration contract
 
-> Self-hosted, multi-tenant HTTP server that stores and serves encrypted `.env*` files. Clients authenticate with bearer tokens scoped to hierarchical paths; the server only ever sees ciphertext, decryption happens client-side using the existing envx/dotenvx wire format.
+This is the local implementation contract, not evidence of production support. The full package exposes the client and server separately. The CLI, SDK, dashboard and stdio MCP use the same namespace and manifest concepts. MCP is read-only. See also [the operator and consumer workflow](./SKILL.md).
 
-## Design decisions (locked)
+## Data and trust boundaries
 
-| Decision | Choice |
-|---|---|
-| Storage paths | Hierarchical `<org>/<team>/<service>/...` |
-| Tenancy | Multi-tenant, `<org>` is the enforced top segment |
-| Hosting | Self-host only — no managed offering |
-| Push authority | `read` / `write` are independent verbs per scope; one token cannot combine `<org>/**` read with **any** write |
-| Encryption keys | Per-leaf-service keypair; workstation `.env.keys` aggregates them |
-| Scope grammar | `*` = one segment, `**` = trailing-only multi-segment, no braces, no extglob, no mid-path `**` |
-| Wire format | Unchanged envx/dotenvx ECIES — server stores and serves ciphertext bytes verbatim |
+- A storage path is `<org>/<repo>/<runtime>/<relative-path>`. The organization matches `[a-z][a-z0-9-]{1,62}`. Other REST segments match `[A-Za-z0-9._-]{1,128}` except `.` and `..`. Paths are NFC, at most 32 segments and 1024 bytes. Absolute paths, empty segments, backslashes and NUL are invalid. Client repository/runtime selectors use `[a-z0-9][a-z0-9._-]{0,62}`. No namespace aliases or global runtime renaming.
+- A manifest has at most 1024 unique files, 256 KiB per file and 32 MiB total. Reject case-insensitive file aliases, directory/file collisions, unsafe paths and private credential names. A local transfer must not follow symbolic or hard links. The HTTP request body limit is 256 KiB, including a JSON manifest.
+- Never transfer private decryption keys or plaintext application secrets. The server's `DOTLOCKER_MANAGED_RUNTIMES` is a JSON array of exact namespace strings. Each listed snapshot contains exactly one nonempty `.env` with encrypted assignments. Optional public key headers are validated. Duplicate names, reserved platform overrides, malformed envelopes and plaintext assignments are rejected. Do not put sensitive data in comments, paths, labels or metadata.
+- Other namespaces can contain nonsecret assets. Environmental files and recognized assignment formats still undergo structural validation. Private-material and plaintext checks are guardrails, **not** a general secret detector. EnvX and the consuming application must decrypt, authenticate and validate the effective configuration. Dotlocker never performs those operations.
+- Use HTTPS; the SDK permits HTTP on loopback for isolated development. No URL credentials, query credentials or redirect forwarding. The server never needs private EnvX keys. Treat metadata as sensitive too.
 
-## Why two keys
+## Access
 
-Auth token controls **which files you can fetch**. `.env.keys` controls **which values you can decrypt**. They are orthogonal — a leaked token yields ciphertext that is useless without the matching private key; a leaked private key is useless without server access. This separation is the entire security story.
+Read and write are independent. A scope starts with the exact organization. `*` matches one segment and `**` matches one or more trailing segments, only at the end. No partial globs or expansions. `acme/api/preview/**:read` can cover a manifest; `acme/api/preview/.env:read` can read that file but does not authorize a subtree. Resource `admin` grants both verbs at that level, not organization administration. A new grant at the same level replaces the previous grant. Session markers (`<org>/_session`) cannot be issued as product-key scopes.
 
-## Wire model
+### App-scoped humans
 
-```
-client                              dotlocker server                fs
-  │   GET /v1/files/acme/api/...      │                          │
-  │   Authorization: Bearer sk_xxx    │                          │
-  ├──────────────────────────────────►│  auth + scope match      │
-  │                                   ├─────────────────────────►│
-  │   ciphertext bytes                │                          │
-  │◄──────────────────────────────────┤◄─────────────────────────┤
-  │                                   │                          │
-  │   read local .env.keys            │                          │
-  │   decrypt with matching private   │                          │
-  │   key, exec target command        │                          │
-```
+Production (`NODE_ENV=production`), Sandblocks selectors, a configured Keyname issuer or Tenancy settings select scoped operation. No shadow/off fallback. `POST /v1/auth/keyname/session` verifies current Keyname user proof via `https://api.keyname.dev/v1/token/verify`. It requires a nonexpired, nonrevoked user, a verified local account **already bound** to the immutable subject, and an intersection of accessible organizations. It does not create an account, discover ownership by email, adopt a sole account or assign legacy organizations. Session lifetime is at most 12 hours and bounded by proof expiry.
 
-## Path grammar
+Protected requests require the matching local session cookie **and** fresh verified bearer proof. Logout can revoke the local session during an authority outage. Human operations use only `https://tenancy.keyname.dev/v2`, the server-pinned application `dotlocker` and a private, dedicated `TENANCY_APPLICATION_TOKEN` alongside verified proof. App-scoped active membership, reviewed organization and project mappings, project ownership, positive unexpired authorization decisions and local grants must agree. Caller-provided app/actor identifiers and Origin are not authority. Missing bindings or unavailable verification fail closed. Production registration, supported response shapes, audience semantics and dedicated credentials still require owner verification.
 
-A storage path is `<org>/<segment>/<segment>/.../<env-file>`, where:
+Scoped humans may inspect and revoke their own matching sessions, not create standalone keys or mirror organizations, users or grants. For an existing readable runtime, `GET /v1/runtimes/<org>/<repo>/<runtime>/access` explains write eligibility. `POST .../access-requests` accepts only `{ "hours": 1 }`, `4` or `24` hours when Tenancy permits write but local access is missing. HTTP 202 records an audit notice with `granted: false`. There is no automatic grant or expiring entitlement.
 
-- `<org>` matches `[a-z][a-z0-9-]{1,62}`
-- Each non-leaf `<segment>` matches `[a-z0-9][a-z0-9-]{0,62}`
-- Leaf `<env-file>` matches `\.env(\.[a-z0-9][a-z0-9-]{0,32})*`
-- Max 8 segments total, max 512 bytes total path length
+### Machines
 
-Anything that fails this grammar is rejected at the single chokepoint (`src/path.ts:normalize`). No `..`, no leading `/`, no mixed separators, no symlinks, no hidden-file segments, no unicode normalization tricks. The chokepoint is the entire path-traversal attack surface.
+`tnk_` project keys use a separate online verifier at `https://tenancy.keyname.dev/v1/service/dotlocker/keys/verify` with the dedicated private `TENANCY_DOTLOCKER_SERVICE_TOKEN`. No app credential or global service-token substitution. Check service, project owner, expiry, revocation, operation grants, one matching key policy and local resource scopes. `GET /v1/control/access` describes required grants and policy coverage, not blanket access to every path.
 
-## Scope grammar
+Metadata, resolve, head and history require `dotlocker:metadata:read`; downloading bytes requires `dotlocker:secrets:read`. A read-only deployment needs both and a runtime read subtree. Machine PUT/DELETE require `dotlocker:files:write`/`dotlocker:files:delete`, matching write scope, `X-Dotlocker-Confirm: change` and an uncommitted runtime. No explicit draft view, publication, share management, user administration or grant changes. A deployment reader is not a publisher.
 
-Scopes are bound to tokens and matched against requested paths:
+### Standalone compatibility
 
-- `*` matches exactly one segment
-- `**` matches one or more trailing segments — **must be the last token**
-- No mid-path `**` (rejected at scope-creation time)
-- No brace expansion, no extglob, no character classes
-- Every scope MUST start with a literal `<org>` segment (no `*/...` or `**`-only scopes)
+Only an installation without scoped authority accepts standalone `plt_` credentials. Local secrets are hashed using scrypt and compared in constant time. Local user keys require both token scopes and current resource grants. Standalone login is disabled unless legacy auth is explicitly enabled; trusted headers also require the separate trust flag and a trusted, sanitizing proxy. Neither path enables scoped access. A limited key is not an admin session.
 
-Examples:
+For standalone HTTP key issuance and edits check full grant coverage by the actor and applicable owner. Writes not pinned to one repository **and** runtime require literal `confirmBroadWrite: true` (operator CLI: `--confirm-broad-write`). Confirm organization-admin and write-capable repository grants too. Passwords use private bindings, not argv. Operator `token create` needs `DOTLOCKER_TOKEN_FD=3`; legacy client `login` needs `DOTLOCKER_LOGIN_FD=3`. The parent must open a private descriptor 3 distinct from stdout and stderr, e.g. a private pipe or a new, empty, single-link, owner-only file. The binding alone does not open it. Plaintext is not printed to the console. HTTP issuance returns it once to the authorized caller.
 
-| Scope | Matches | Rejects |
-|---|---|---|
-| `acme/payments/api/.env.prod` | exact only | anything else |
-| `acme/payments/*/.env.prod` | one segment under `payments` | `acme/payments/api/v2/.env.prod` |
-| `acme/payments/**` | everything under payments | `acme/billing/...` |
-| `acme/**` | everything in org | other orgs |
+## REST and versioning
 
-## Token model
+| Route | Semantics |
+| --- | --- |
+| `GET /v1/health` | Anonymous liveness. `releaseSnapshot` is a configured hint only. |
+| `GET /v1/ready` | Anonymous metadata/schema and object readiness, returning `{ "ok": true }` or a redacted 503. Not write access or candidate verification. |
+| `GET /v1/me`, `POST /v1/auth/switch-org`, `POST /v1/auth/logout` | Current identity and visible grants, authorized session scope change and local sign-out. |
+| `/v1/tokens`, `/v1/tokens/<id>` | Session inventory/revocation. Standalone sessions can also issue and edit eligible user keys. |
+| `/v1/users`, `/v1/orgs`, `/v1/grants/*` | Standalone provisioning under applicable session/admin checks. Reading organization grants requires admin authority. |
+| `GET /v1/files-meta/<org>[/<repo>[/<runtime>]]`, `GET /v1/resolve/<org>/<repo>[/<runtime>]` | Authorized metadata and path listing. Resolution is not a deployment manifest. |
+| `GET /v1/files/<path>` | Authorized bytes for the selected revision. No decryption. |
+| `PUT`, `DELETE /v1/files/<path>` | Write or tombstone a **draft**, never publish. Use octet-stream for PUT. Guard changes with a quoted SHA-256 `If-Match`, or creation with `If-None-Match: *`. |
+| `POST`, `DELETE /v1/public-files`, `GET /public/<id>` | Creation needs read and write on an eligible unversioned asset. Links bind the digest. No managed, encrypted, environment, hidden or published assets. Revocation needs write. |
+| `GET /v1/runtimes/<org>` | Authorized runtime inventory, including empty published trees. |
+| `GET /v1/audit/<org>`, `GET /v1/operations/storage`, `/v1/webhooks` | Organization-admin diagnostics and endpoint management. Storage path comparisons are not cryptographic object verification. |
 
-```ts
-interface Token {
-  readonly id: string;          // tok_<random>
-  readonly org: string;         // enforced top-segment isolation
-  readonly scopes: readonly TokenScope[];
-  readonly createdAt: number;   // unix ms
-  readonly expiresAt: number | null;
-  readonly revokedAt: number | null;
-  readonly label: string;       // human-readable for audit log
-}
+Read selectors: `view=draft` is editable state; `view=published` excludes unversioned material; `version=<64-character lowercase hash>` selects a snapshot in the exact namespace. Never combine draft and version. Default file reads use the head where present and retain legacy unversioned reads otherwise. A missing or corrupt published object must never fall back to a mutable path.
 
-interface TokenScope {
-  readonly path: string;        // glob, must start with `${org}/`
-  readonly access: "read" | "write";
-}
-```
+Under `/v1/runtimes/<org>/<repo>/<runtime>`:
 
-**Mint-time invariants:**
+1. `GET /head` and `GET /versions` require complete read access. Each version has namespace, `hash`, `shortHash`, `treeHash`, `parentHash`, creation metadata, files and optional `restoredFrom`. The 12-character short hash is for display; clients resolve unique 4–64 character hex references against authorized history. Missing and ambiguous references fail.
+2. `GET /write-policy` reports managed selection to a writer. `PUT /objects/<sha256>` stages hash-checked octet-stream bytes for this namespace and uploader without changing the head. A global blob digest alone does not authorize a reference.
+3. `POST /versions` requires `files: [{path, sha256, size}]` and `expectedParentHash` (explicit `null` for initial publication). `source` defaults to `upload`. A `draft` publication must match reviewed drafts. `restore` requires `restoredFrom` and the exact authorized historical tree. Do not discard other pending edits. Recheck the parent, draft and applicable deadlines under the writer lock. HTTP 409 requires review, not blind retry.
+4. The tree digest is SHA-256 over path-sorted entries `path NUL sha256 NUL decimal-size LF`. New version hashes use `runtime-version-v2 NUL namespace NUL treeHash NUL parent-or-empty`. This separates version identity from reusable content identity. Preserve existing references. A changed tree appends (201); identical content at the current head is a no-op (200). Restoring a different tree appends a new head and preserves rollback provenance. No deployment route changes.
+5. A committed response can have `projection: pending`. Recover the mutable path cache using `POST /projection` with `{hash}` for the still-current head. Do not publish again to repair it.
 
-1. Every scope's path must start with the token's `org` segment.
-2. A token containing any `write` scope must not also contain a broad-read scope (`<org>/**` or `<org>/*` patterns where `*` is the *only* remaining content). Operators must mint narrow publish tokens deliberately.
-3. Scope paths must not contain mid-path `**`.
+## Protected publication and release evidence
 
-Token storage: hash on insert (argon2id), compare on lookup. Plaintext token returned only once at mint time.
+`DOTLOCKER_RELEASE_POLICY` is an operator-owned JSON array of `{org, repo, runtime, approvals}`. Unlisted namespaces have ordinary publication checks; an empty approvals list freezes a listed namespace. Invalid or duplicate namespace policy fails startup. Every approval binds `publisher: {kind: "subject" | "local-token", id}`, `expiresAt` (Unix ms), `treeHash`, `expectedParentHash`, `source` and, for a restore only, `restoredFrom`. Use record IDs, never bearer values. These checks supplement authorization, not replace it. There is no HTTP self-approval.
 
-## API surface
+Authorized history exposes protection status and sanitized `evidence`. A server embedding can inject a `ReleaseEvidenceReader`; it must authenticate its sources independently. By default `serve` has no collector. Its optional `DOTLOCKER_RELEASE_EVIDENCE` setting binds exact namespaces to private files and separate Ed25519 public keys for prepared and running records. Signatures authenticate observer assertions, not freshness, publication or process integrity. A preparation record contains `org`, `repo`, `runtime`, `version`, `.env` digest `sha256`, `revision`, `candidate` and `preparedAt`. Running evidence adds `loadedAt` and `observedAt`. Require the same namespace, actual single-file immutable manifest and coherent timestamps. Missing, malformed, future or unavailable evidence is unknown. A last observation older than five minutes is stale. A fresh mismatch is drift; a fresh match is current. A newer published head alone is **not** drift. These schemas cannot authenticate the observer.
 
-All routes require `Authorization: Bearer <token>` except `/v1/health`. The auth hook resolves the token, binds `req.org` and `req.scopes`, and rejects any path whose first segment does not match `req.org`.
+## Setup and diagnostics
 
-### `GET /v1/files/<org>/<path>`
+`setup <integration>` and the integration catalog use the same metadata-only lookup and planner. Deployment previews require a nonempty snapshot, enumerate read grants and pin an exact version. `managedLayout: single-env` describes filenames, not authenticated ciphertext. MCP setup requests only metadata read and does not generate a pull. Previews do not issue keys, configure jobs or deploy. `doctor --inspect-prepared` is an opt-in local managed-file check, not an MCP operation. Inspect `schema.state`: `missing`, `policy-failed`, `missing-required` or `matches`. It reports missing configured names and counts additional names without printing values. This does not replace checking the prepared receipt, decryption or running evidence.
 
-Returns the raw ciphertext bytes of the requested env file.
+Admin storage diagnostics compare paths in published heads and unversioned file metadata with the path cache, not pending changes on versioned runtimes. Reported paths must belong to the current organization. Neither an empty report nor a healthy service proves object integrity.
 
-- Requires a `read` scope matching `<org>/<path>`.
-- 200 → `application/octet-stream`, body is the ciphertext file contents (unchanged from disk).
-- 404 if file does not exist.
-- 403 if no scope matches.
-- 401 if no/invalid token.
+## Client and persistence boundaries
 
-### `PUT /v1/files/<org>/<path>`
+Managed selections require an explicit repository map with unique runtime names. Sandblocks selectors and explicit Dotlocker and EnvX selections must agree; no `NODE_ENV` fallback or local credential-file discovery in managed mode. A missing explicit `--config` is an error. `plan` is read-only. `push --expected-version` checks the reviewed parent; use `empty` only initially. Managed push requires it. Pin `pull --version` for deployment.
 
-Uploads the raw ciphertext bytes for the path. Server does not parse or validate format beyond size + path checks.
+Prepare privately on the target filesystem. A managed activation replaces `<targetDir>/<runtime>/.env` by rename and records metadata in `<targetDir>/.dotlocker-receipts/<runtime>.json`. Serialize preparations. The file and receipt are not one atomic filesystem transaction: recheck them before start, and repeat pinned preparation after an interrupted mismatch. Unmanaged `pull` and `sync` use `locker-details.json`, preserve unrelated files and retire unchanged outputs owned by the matching prior receipt. `stage` is offline. `exec` passes an allowlisted environment, not transport credentials. EnvX selection, value validation and running evidence are separate consumer responsibilities.
 
-- Requires a `write` scope matching `<org>/<path>`.
-- Request body: ciphertext bytes, `application/octet-stream`. Max 256 KiB.
-- Server writes to a temp path under `/data` then atomically renames into place.
-- 204 on success.
-- 413 if body exceeds size cap.
-- 403/401 as above.
-
-### `GET /v1/resolve/<org>/<path>?env=<env>`
-
-Returns an ordered manifest of files the client should fetch to assemble a cascade, broad → specific. Used by the CLI's remote-cascade flow.
-
-```json
-{
-  "files": [
-    "acme/.env",
-    "acme/payments/.env",
-    "acme/payments/api/.env",
-    "acme/payments/api/.env.prod"
-  ]
-}
-```
-
-Only files the requesting token has `read` scope for are returned. Files that do not exist are omitted (not 404).
-
-### `GET /v1/health`
-
-200 always. No auth. Returns `{ "ok": true, "version": "<sha>" }`.
-
-### Admin routes
-
-There are none. Org creation and token minting happen via the operator CLI on the server host. Rationale: keeps the over-the-wire surface free of god-mode routes that become CVE magnets.
-
-## Operator CLI (server-side)
-
-The same `dotlocker` binary that runs the server also acts as the operator tool. Operator subcommands talk directly to the SQLite store on disk; no HTTP roundtrip. Requires shell access to the server host.
-
-```sh
-dotlocker serve                                          # start the HTTP server
-dotlocker org create acme                                # create a new org namespace
-dotlocker token create --org acme \
-                   --scope 'acme/payments/**:read' \
-                   --scope 'acme/payments/api/staging:write' \
-                   --label "ci-publish" \
-                   --expires 30d                     # mint a token (prints plaintext once)
-dotlocker token list --org acme
-dotlocker token revoke <id>
-```
-
-## Client CLI (workspace-side)
-
-The same `dotlocker` binary, run on a developer machine or in CI, provides client subcommands that talk to a remote dotlocker server over HTTP. These never touch the server's SQLite or filesystem directly.
-
-```sh
-dotlocker init                                # one-time: write dotlocker.config.json at workspace root
-dotlocker pull                                # fetch + decrypt → write local .env.<type>
-dotlocker pull --out .env.local               # explicit output path
-dotlocker exec -- node app.js                 # fetch + decrypt → exec with env injected (no file on disk)
-dotlocker push .env.prod                      # encrypt locally + upload (requires write scope)
-dotlocker status                              # show resolved config + reachability check
-```
-
-### Required inputs
-
-Every client subcommand needs four pieces of information:
-
-| Field | What | Required |
-|---|---|---|
-| `token` | bearer token (`sk_xxx`) | yes |
-| `org` | top-segment under which the request resolves | yes |
-| `service` | path within the org (`payments/api`, may be multiple segments) | yes |
-| `env` | environment / type (`dev`, `staging`, `prod`, …) | yes |
-
-Plus `server` (the dotlocker HTTP endpoint). Together these compose the storage path: `<org>/<service>/.env.<env>`.
-
-### Resolution order
-
-For each required field, the CLI walks this chain and uses the first source that supplies a value:
-
-1. **CLI flag** — `--token`, `--server`, `--org`, `--service`, `--env` (or `--type` as an alias).
-2. **Environment variable** — `DOTLOCKER_TOKEN`, `DOTLOCKER_SERVER`, `DOTLOCKER_ORG`, `DOTLOCKER_SERVICE`, `DOTLOCKER_ENV`.
-3. **Config file** — `--config <path>` flag if given; otherwise discovery walk for `dotlocker.config.{ts,js,json}` or `.locker.json` from cwd up to the workspace root (same walk envx uses). A Docker user can mount a file at any path and pass `--config /mnt/dotlocker.json`.
-4. **Interactive prompt** — only if `process.stdin.isTTY`. Each missing field is prompted in order. `token` is read with masking.
-5. **Error** — non-TTY and still missing → exit 2 with a descriptive message naming the field.
-
-### Config file shape
-
-```jsonc
-// dotlocker.config.json (workspace root, safe to commit if no token)
-{
-  "server": "https://dotlocker.acme.internal",
-  "org": "acme",
-  "service": "payments/api",
-  "env": "prod"
-}
-```
-
-```ts
-// dotlocker.config.ts — typed variant
-import { defineConfig } from "@dotlocker/dotlocker/client";
-export default defineConfig({
-  server: "https://dotlocker.acme.internal",
-  org: "acme",
-  service: "payments/api",
-  env: "prod",
-});
-```
-
-**Tokens never live in the committed config file.** They come from `DOTLOCKER_TOKEN`, `--token`, or interactive prompt. The config schema rejects a `token` field with a load-time error to make this hard to get wrong by accident.
-
-### `dotlocker init`
-
-Interactive setup that prompts for `server`, `org`, `service`, `env`, then writes a `dotlocker.config.json` at the workspace root. Tests reachability with the supplied token (does not persist it). Idempotent — refuses to overwrite an existing config unless `--force`.
-
-### Behavior: `dotlocker pull`
-
-1. Resolve config.
-2. `GET /v1/resolve/<org>/<service>?env=<env>` to get the cascade manifest.
-3. `GET /v1/files/<org>/<file>` for each entry in order.
-4. Locate the local `.env.keys` (same workspace walk envx uses).
-5. Decrypt each file, merge later-wins.
-6. Write to `--out` if given, else `.env.<env>` at cwd.
-
-### Behavior: `dotlocker exec`
-
-Steps 1–5 as `dotlocker pull`, but instead of writing a file, spawn the child command (everything after `--`) with the resolved env merged onto `process.env`. Decryption happens in-memory only; no plaintext touches disk.
-
-### Behavior: `dotlocker push`
-
-1. Read the local plaintext file passed as argument.
-2. Fetch the per-service public key (cached locally; refreshed on cache miss).
-3. Encrypt values with the public key, preserving comments and blank lines.
-4. `PUT /v1/files/<org>/<service>/.env.<env>` with the resulting bytes.
-5. Server returns 204 → exit 0. Anything else → exit 1 with the server's message.
-
-### Behavior: `dotlocker status`
-
-Prints the resolved config (token masked), the source each field came from (flag/env/file/prompt), and the result of `GET /v1/health` against the resolved server. Non-zero exit on reachability failure.
-
-## Storage layout
-
-```
-/data/
-├── dotlocker.db                       # SQLite: tokens, orgs, audit
-└── envs/
-    └── <org>/
-        └── <team>/
-            └── <service>/
-                ├── .env
-                ├── .env.prod
-                └── .env.staging
-```
-
-One filesystem hierarchy mirrors the URL hierarchy. Backup is `tar /data`. When this gets painful (renames, soft delete, GDPR) we move to hash-flat with SQLite metadata — not now.
-
-## SQLite schema
-
-```sql
-CREATE TABLE orgs (
-  name        TEXT PRIMARY KEY,           -- matches path grammar
-  created_at  INTEGER NOT NULL
-);
-
-CREATE TABLE tokens (
-  id          TEXT PRIMARY KEY,           -- tok_<random>
-  org         TEXT NOT NULL REFERENCES orgs(name) ON DELETE CASCADE,
-  hash        TEXT NOT NULL,              -- argon2id of the plaintext
-  scopes      TEXT NOT NULL,              -- JSON array of {path, access}
-  label       TEXT NOT NULL DEFAULT '',
-  created_at  INTEGER NOT NULL,
-  expires_at  INTEGER,                    -- null = no expiry
-  revoked_at  INTEGER                     -- null = active
-);
-
-CREATE INDEX tokens_org ON tokens(org);
-
-CREATE TABLE audit (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts          INTEGER NOT NULL,
-  org         TEXT NOT NULL,
-  token_id    TEXT,                       -- null for anonymous (health)
-  action      TEXT NOT NULL,              -- 'get' | 'put' | 'deny' | 'auth_fail'
-  path        TEXT NOT NULL,
-  status      INTEGER NOT NULL,           -- HTTP status returned
-  ip          TEXT
-);
-
-CREATE INDEX audit_org_ts ON audit(org, ts);
-```
-
-## Rate limits & quotas
-
-Per-org token-bucket on requests, configurable per-org override in `config.yaml`:
-
-```yaml
-defaults:
-  requests_per_minute: 600
-  storage_bytes: 10485760     # 10 MiB
-overrides:
-  acme:
-    requests_per_minute: 6000
-```
-
-Exceeding the rate limit returns 429 with `Retry-After`. Exceeding storage quota fails the `PUT` with 507.
-
-## Out of scope for MVP
-
-- Signed manifests (replay protection) — defer until a real consumer needs it.
-- OIDC/SSO for admin operations — operator CLI on the host is enough for self-host MVP.
-- S3-backed storage — filesystem is fine for the volume self-hosted teams will see.
-- Cross-org operations — never, by design.
-
-## Threat model summary
-
-| Attacker | Capability | Mitigation |
-|---|---|---|
-| Network observer | TLS-protected by reverse proxy | Operator runs behind TLS-terminating proxy (nginx, Caddy, etc.) |
-| Stolen read token | Fetch ciphertext within scope | Useless without matching `.env.keys` private key |
-| Stolen write token | Upload bogus ciphertext to scope | Bounded by narrow write scope (one service/env); auditable |
-| Server compromise | Read every ciphertext on disk + SQLite | Still no plaintext; rotate keys via `envx rotate` |
-| Server compromise (active) | Serve attacker-controlled ciphertext | Client's `.env.keys` won't decrypt foreign-keypair ciphertext → loud failure. Replay of older legitimate file still possible — Phase 3 signed manifests close this. |
-| Token mint with broad+write scopes | Privilege escalation | Rejected at mint time |
-| Path traversal | Read outside org/scope | Single chokepoint normalizer rejects |
-| Cross-tenant access | Read another org's files | Auth hook binds `req.org` to token; routes assert path-org match |
+SQLite v6 uses `<data>/pluto.db`. New isolated databases can initialize on service start; existing schemas must be upgraded explicitly. PostgreSQL is a single metadata authority, not an addition to a local identity database. Filesystem and S3-compatible adapters store mutable projections and content-addressed blobs. Built-in HTTP writes use database transactions for audit and matching outbox rows, not distributed transactions with objects or identity authorities. Injected legacy adapters do not guarantee atomic audit. A separate worker sends signed webhooks at least once. Deduplicate delivery IDs. Retention preview is read-only and protects all history. No automated production migration, garbage collection, signing of snapshots or traffic promotion is implied.

@@ -1,9 +1,17 @@
 # Workspace quality and build tasks.
-build: pnpm --filter @dotlocker/shared exec rune build && pnpm --filter @dotlocker/client exec rune build && pnpm --filter @dotlocker/server exec rune build && pnpm --filter @dotlocker/ui exec rune build && pnpm --filter @dotlocker/ui-shared exec rune build && pnpm --filter @dotlocker/site exec rune build && pnpm --filter @dotlocker/webui exec rune build && pnpm --filter @dotlocker/dotlocker exec rune build && pnpm exec tsc -p packages/apps/mcp/tsconfig.json
-test: pnpm --filter @dotlocker/client exec rune test && pnpm --filter @dotlocker/server exec rune test && pnpm --filter @dotlocker/dotlocker exec rune test
-typecheck: pnpm --filter @dotlocker/client exec rune typecheck && pnpm --filter @dotlocker/server exec rune typecheck && pnpm --filter @dotlocker/dotlocker exec rune typecheck && pnpm exec tsc -p packages/apps/mcp/tsconfig.json --noEmit
-lint: pnpm --filter @dotlocker/client exec rune lint && pnpm --filter @dotlocker/server exec rune lint
-format: pnpm --filter @dotlocker/client exec rune format && pnpm --filter @dotlocker/server exec rune format
+build: node quality/workspace.mjs build
+test: node quality/workspace.mjs test-unit
+test-unit: node quality/workspace.mjs test-unit
+test-contracts: node quality/workspace.mjs test-contracts
+test-storage: node quality/workspace.mjs test-storage
+test-ui: node quality/workspace.mjs test-ui
+typecheck: node quality/workspace.mjs typecheck
+lint: node quality/workspace.mjs lint
+format: node quality/workspace.mjs format
+quality-static: node quality/workspace.mjs quality-static
+quality-playwright: node quality/workspace.mjs quality-playwright
+validate-runtime: node quality/workspace.mjs validate-runtime
+quality-gate: node quality/workspace.mjs quality-gate
 
 # Public package releases.
 release: pnpm exec m-release --yes

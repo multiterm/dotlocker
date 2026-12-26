@@ -1,8 +1,11 @@
 @layer base {
   :root {
-    --pltgds-typography-font-family-display: "Unbounded", "Space Grotesk", Inter, ui-sans-serif, system-ui, sans-serif;
-    --pltgds-typography-font-family-sans: "Inter Tight", Inter, ui-sans-serif, system-ui, sans-serif;
-    --pltgds-typography-font-family-mono: "Space Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    --pltgds-typography-font-family-display:
+      "Unbounded", "Space Grotesk", Inter, ui-sans-serif, system-ui, sans-serif;
+    --pltgds-typography-font-family-sans:
+      "Inter Tight", Inter, ui-sans-serif, system-ui, sans-serif;
+    --pltgds-typography-font-family-mono:
+      "Space Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
     --pltgds-typography-font-weight-regular: 400;
     --pltgds-typography-font-weight-medium: 500;
     --pltgds-typography-font-weight-semibold: 650;
@@ -24,30 +27,30 @@
     --pltgds-radius-md: 16px;
     --pltgds-radius-lg: 22px;
     --pltgds-radius-xl: 30px;
-    --pltgds-motion-ease: cubic-bezier(.22,1,.36,1);
-    --pltgds-shadow-soft: 0 18px 60px rgb(0 0 0 / .18);
-    --pltgds-shadow-hard: 0 28px 110px rgb(0 0 0 / .36);
+    --pltgds-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --pltgds-shadow-soft: 0 18px 60px rgb(0 0 0 / 0.18);
+    --pltgds-shadow-hard: 0 28px 110px rgb(0 0 0 / 0.36);
   }
 
   /* Semantic component modes: data-mode remaps component-local color tokens.
    * This mirrors the Portal GDS API while remaining palette-independent. */
-  [data-mode='Primary'] {
+  [data-mode="Primary"] {
     --pltgds-modes-color8: var(--pltgds-color-brand1);
     --pltgds-modes-color9: var(--pltgds-color-brand1);
   }
-  [data-mode='Secondary'] {
+  [data-mode="Secondary"] {
     --pltgds-modes-color8: var(--pltgds-color-text2);
     --pltgds-modes-color9: var(--pltgds-color-text2);
   }
-  [data-mode='Danger'] {
+  [data-mode="Danger"] {
     --pltgds-modes-color8: var(--pltgds-color-danger);
     --pltgds-modes-color9: var(--pltgds-color-danger);
   }
-  [data-mode='Success'] {
+  [data-mode="Success"] {
     --pltgds-modes-color8: var(--pltgds-color-success);
     --pltgds-modes-color9: var(--pltgds-color-success);
   }
-  [data-mode='Warning'] {
+  [data-mode="Warning"] {
     --pltgds-modes-color8: var(--pltgds-color-warning);
     --pltgds-modes-color9: var(--pltgds-color-warning);
   }

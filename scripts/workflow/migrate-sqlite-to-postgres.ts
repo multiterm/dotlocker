@@ -9,7 +9,9 @@ const postgres = require("postgres") as typeof import("postgres").default;
 const sqlitePath = process.argv[2];
 const databaseUrl = process.env.PLUTO_DATABASE_URL ?? process.env.DATABASE_URL;
 if (!sqlitePath || !databaseUrl) {
-  throw new Error("usage: PLUTO_DATABASE_URL=postgres://... tsx migrate-sqlite-to-postgres.ts <pluto.db>");
+  throw new Error(
+    "usage: PLUTO_DATABASE_URL=postgres://... tsx migrate-sqlite-to-postgres.ts <pluto.db>",
+  );
 }
 
 const source = new Database(sqlitePath, { readonly: true, fileMustExist: true });
@@ -76,16 +78,41 @@ const columns: Record<(typeof tableMap)[number][0], readonly string[]> = {
   ],
   audit: ["id", "ts", "org", "token_id", "action", "path", "status", "ip", "warning"],
   runtime_versions: [
-    "hash", "short_hash", "tree_hash", "parent_hash", "org", "repo", "runtime", "created_at", "created_by",
+    "hash",
+    "short_hash",
+    "tree_hash",
+    "parent_hash",
+    "org",
+    "repo",
+    "runtime",
+    "created_at",
+    "created_by",
   ],
   runtime_version_files: ["version_hash", "path", "sha256", "size"],
   runtime_heads: ["org", "repo", "runtime", "version_hash"],
   webhook_endpoints: [
-    "id", "org", "name", "url", "events", "signing_secret", "enabled", "created_at", "updated_at",
-    "last_delivered_at", "last_status",
+    "id",
+    "org",
+    "name",
+    "url",
+    "events",
+    "signing_secret",
+    "enabled",
+    "created_at",
+    "updated_at",
+    "last_delivered_at",
+    "last_status",
   ],
   webhook_deliveries: [
-    "id", "webhook_id", "event", "payload", "status", "response_status", "error", "created_at", "completed_at",
+    "id",
+    "webhook_id",
+    "event",
+    "payload",
+    "status",
+    "response_status",
+    "error",
+    "created_at",
+    "completed_at",
   ],
 };
 
@@ -107,7 +134,9 @@ try {
       }
       const selectedColumns = columns[sourceTable];
       const rows = source
-        .prepare(`SELECT ${selectedColumns.map(quoteIdentifier).join(", ")} FROM ${quoteIdentifier(sourceTable)}`)
+        .prepare(
+          `SELECT ${selectedColumns.map(quoteIdentifier).join(", ")} FROM ${quoteIdentifier(sourceTable)}`,
+        )
         .all() as Array<Record<string, unknown>>;
       for (const row of rows) {
         const values = selectedColumns.map((column) => row[column]);
@@ -125,13 +154,19 @@ try {
   for (const [sourceTable, targetTable] of tableMap) {
     if (!sourceTableExists(sourceTable)) continue;
     const sourceCount = Number(
-      (source.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(sourceTable)}`).get() as { count: number }).count,
+      (
+        source.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(sourceTable)}`).get() as {
+          count: number;
+        }
+      ).count,
     );
     const [{ count: targetCount }] = await sql.unsafe(
       `SELECT COUNT(*)::int AS count FROM ${quoteIdentifier(targetTable)}`,
     );
     if (sourceCount !== Number(targetCount)) {
-      throw new Error(`${sourceTable} verification failed: SQLite=${sourceCount}, PostgreSQL=${targetCount}`);
+      throw new Error(
+        `${sourceTable} verification failed: SQLite=${sourceCount}, PostgreSQL=${targetCount}`,
+      );
     }
     process.stdout.write(`verified ${targetTable}: ${targetCount}\n`);
   }
@@ -142,9 +177,7 @@ try {
 
 function sourceTableExists(table: string): boolean {
   return Boolean(
-    source
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(table),
+    source.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
   );
 }
 

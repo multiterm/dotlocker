@@ -4,13 +4,74 @@ import Database from "better-sqlite3";
 
 export type DB = Database.Database;
 
+const currentSchema = 6;
+
+/** Explicit initialization / upgrade entry point for SQLite administration. */
 export function openDb(path: string): DB {
+  return connect(path, true);
+}
+
+/** Only initialize a fresh local store. Never upgrade an existing database on startup. */
+export function openServiceDb(path: string): DB {
+  return connect(path, false);
+}
+
+export function openReadOnlyDb(path: string): DB {
+  const db = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    assertSqliteSchema(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function assertSqliteSchema(db: DB): void {
+  try {
+    if (db.prepare("SELECT max(version) FROM schema_version").pluck().get() !== currentSchema)
+      throw new Error();
+    // Also check the actual tables: a marker alone is not evidence of a complete migration.
+    db.prepare(
+      `SELECT u.keyname_subject, t.service, a.warning, p.sha256, f.deleted_at,
+      v.restored_from, h.version_hash, b.expires_at, r.sha256, w.enabled, w.signing_secret,
+      w.url, w.events, w.last_delivered_at, w.last_status, d.status, d.payload, d.webhook_id,
+      d.destination_hash, d.attempts, d.available_at, d.lease_id, d.completed_at, d.response_status,
+      g.access, o.name, m.role, j.access, l.allowed_sources, u.totp_secret, u.totp_enabled_at
+      FROM users u, tokens t, audit a, public_files p, file_records f, runtime_versions v,
+      runtime_heads h, runtime_uploads b, runtime_version_files r, webhook_endpoints w,
+      webhook_deliveries d, runtime_grants g, orgs o, org_memberships m, repo_grants j,
+      services l LIMIT 0`,
+    ).all();
+  } catch {
+    throw new Error("Incompatible SQLite schema; review migrations before startup");
+  }
+}
+
+function connect(path: string, upgrade: boolean): DB {
   const db = new Database(path);
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  db.pragma("synchronous = NORMAL");
-  migrate(db);
-  return db;
+  try {
+    db.pragma("foreign_keys = ON");
+    const fresh = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get();
+    if (upgrade || fresh) {
+      db.transaction(() => {
+        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_version'").get()) {
+          const version = db.prepare("SELECT max(version) FROM schema_version").pluck().get();
+          if (Number(version) > currentSchema) throw new Error("Unsupported newer SQLite schema");
+        }
+        migrate(db);
+        assertSqliteSchema(db);
+      }).immediate();
+    } else {
+      assertSqliteSchema(db);
+    }
+    db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function migrate(db: DB): void {
@@ -125,6 +186,13 @@ function migrate(db: DB): void {
 
     CREATE INDEX IF NOT EXISTS public_files_org ON public_files(org, created_at);
 
+    CREATE TABLE IF NOT EXISTS runtime_uploads (
+      org TEXT NOT NULL REFERENCES orgs(name) ON DELETE CASCADE,
+      repo TEXT NOT NULL, runtime TEXT NOT NULL, token_id TEXT NOT NULL,
+      sha256 TEXT NOT NULL, expires_at INTEGER NOT NULL,
+      PRIMARY KEY (org, repo, runtime, token_id, sha256)
+    );
+
     CREATE TABLE IF NOT EXISTS runtime_versions (
       hash        TEXT PRIMARY KEY,
       short_hash  TEXT NOT NULL,
@@ -191,6 +259,7 @@ function migrate(db: DB): void {
     INSERT OR IGNORE INTO schema_version (version) VALUES (1);
     INSERT OR IGNORE INTO schema_version (version) VALUES (2);
     INSERT OR IGNORE INTO schema_version (version) VALUES (3);
+    INSERT OR IGNORE INTO schema_version (version) VALUES (4);
   `);
 
   ensureColumn(db, "tokens", "user_email", "TEXT REFERENCES users(email)");
@@ -199,6 +268,18 @@ function migrate(db: DB): void {
   ensureColumn(db, "users", "totp_enabled_at", "INTEGER");
   ensureColumn(db, "users", "keyname_subject", "TEXT");
   ensureColumn(db, "audit", "warning", "TEXT");
+  ensureColumn(db, "public_files", "sha256", "TEXT");
+  ensureColumn(db, "runtime_versions", "restored_from", "TEXT REFERENCES runtime_versions(hash)");
+  db.exec("INSERT OR IGNORE INTO schema_version (version) VALUES (5)");
+  // Legacy deliveries do not prove the originally selected destination. Never
+  // infer it from a mutable endpoint or auto-send them after an upgrade.
+  ensureColumn(db, "webhook_deliveries", "destination_hash", "TEXT");
+  ensureColumn(db, "webhook_deliveries", "attempts", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "webhook_deliveries", "available_at", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "webhook_deliveries", "lease_id", "TEXT");
+  db.exec(`CREATE INDEX IF NOT EXISTS webhook_deliveries_available
+    ON webhook_deliveries(status, available_at, created_at);
+    INSERT OR IGNORE INTO schema_version (version) VALUES (6)`);
   db.exec("CREATE INDEX IF NOT EXISTS tokens_service ON tokens(org, service)");
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS users_keyname_subject ON users(keyname_subject) WHERE keyname_subject IS NOT NULL",

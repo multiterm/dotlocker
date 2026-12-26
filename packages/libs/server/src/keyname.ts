@@ -1,43 +1,59 @@
-const DEFAULT_ISSUER = "https://api.keyname.dev";
+import { ForbiddenError, UnauthorizedError } from "@dotlocker/shared";
+import { z } from "zod";
+import { authorityId, requestAuthority, targetFields, unavailable } from "./authority.js";
 
-export interface KeynameSession {
-  id: string;
-  userEmail: string;
-  principalType: "user" | "machine";
-  subject: string;
-  expiresAt: number | null;
-  revokedAt: number | null;
-}
+const user = z.object({
+  ...targetFields,
+  id: authorityId,
+  userEmail: z.string().email(),
+  userEmailVerified: z.literal(true).optional(),
+  emailVerified: z.literal(true).optional(),
+  principalType: z.literal("user"),
+  subject: authorityId,
+  expiresAt: z.int().positive(),
+  revokedAt: z.null(),
+});
+export type KeynameSession = z.infer<typeof user>;
 
 export function keynameIssuer(): string {
-  return (process.env.KEYNAME_ISSUER_URL ?? DEFAULT_ISSUER).replace(/\/$/, "");
+  const issuer = "https://api.keyname.dev";
+  const configured = process.env.KEYNAME_ISSUER_URL;
+  if (configured !== undefined && configured !== issuer && configured !== `${issuer}/`)
+    unavailable();
+  return issuer;
 }
 
-/** Verify an auth.js access token with Keyname. Pluto never trusts claims sent
- * directly by the browser and never receives a Keyname password or refresh token. */
-export async function verifyKeynameSession(accessToken: string): Promise<KeynameSession> {
-  const response = await fetch(`${keynameIssuer()}/v1/auth/session`, {
-    headers: {
-      authorization: `Bearer ${accessToken}`,
-      accept: "application/json",
-    },
-  });
-  if (!response.ok) throw new Error(`Keyname session verification failed (${response.status})`);
-  const body = (await response.json()) as {
-    authenticated?: boolean;
-    session?: KeynameSession;
-  };
-  const session = body.session;
+/** Core verifies the opaque auth.js proof. A session cookie, email, decoded
+ * claim or locally issued token cannot stand in for a current human proof. */
+export async function verifyKeynameSession(
+  accessToken: string,
+  fetcher: typeof fetch = fetch,
+): Promise<KeynameSession> {
   if (
-    body.authenticated !== true ||
-    !session ||
-    session.principalType !== "user" ||
-    !session.subject ||
-    !session.userEmail ||
-    session.revokedAt !== null ||
-    (session.expiresAt !== null && session.expiresAt <= Date.now())
-  ) {
-    throw new Error("Keyname did not return an active human session");
+    !/^[\x21-\x7e]{1,8192}$/.test(accessToken) ||
+    /^(tnk_|plt_)/.test(accessToken) ||
+    [
+      process.env.TENANCY_APPLICATION_TOKEN,
+      process.env.TENANCY_DOTLOCKER_SERVICE_TOKEN,
+      process.env.TENANCY_SERVICE_TOKEN,
+    ].includes(accessToken)
+  )
+    throw new UnauthorizedError();
+  try {
+    const body = await requestAuthority(
+      `${keynameIssuer()}/v1/token/verify`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ token: accessToken }),
+      },
+      fetcher,
+    );
+    const result = z.object({ ...targetFields, token: user }).safeParse(body);
+    if (!result.success || result.data.token.expiresAt <= Date.now()) throw new UnauthorizedError();
+    return result.data.token;
+  } catch (error) {
+    if (error instanceof ForbiddenError) throw new UnauthorizedError();
+    throw error;
   }
-  return session;
 }

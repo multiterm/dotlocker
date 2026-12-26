@@ -1,15 +1,26 @@
 // #region -- Operator CLI subcommands ----------------------
 
 import { join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { existsSync, fstatSync, mkdirSync, writeFileSync } from "node:fs";
 import type { Argv, CommandModule } from "yargs";
-import { openDb } from "./db.js";
-import { FileStore } from "./files.js";
-import { objectStoreFromEnvironment } from "./object-store.js";
+import { openServiceDb } from "./db/sqlite.js";
+import { databaseUrl, openBackend } from "./db/backend.js";
+import { runWebhookWorker, webhookTransport } from "./webhook-worker.js";
+import { FileStore, filesystemInventory } from "./files.js";
+import { configuredS3Store, objectStoreFromEnvironment } from "./object-store.js";
+import { retentionPreview } from "./retention.js";
 import { buildServer } from "./http.js";
+import { signedReleaseEvidence } from "./signed-evidence.js";
 import { createOrg, listOrgs, mintToken, listTokens, revokeToken } from "./tokens.js";
 import type { Access, TokenScope } from "@dotlocker/shared";
-import { PlutoError } from "@dotlocker/shared";
+import { ConfigError, PlutoError, requirePrivateOutput } from "@dotlocker/shared";
+import {
+  requireBroadWriteConfirmation,
+  requireKeyGrants,
+  reviewKeyScopes,
+  standaloneLabel,
+} from "./key-policy.js";
+import { requiresTenancy } from "./tenancy.js";
 import { createUser, listUsers, verifyUserEmail } from "./users.js";
 import { listServices, upsertService } from "./services.js";
 import {
@@ -26,10 +37,22 @@ interface ServerCommonArgs {
   readonly data: string;
 }
 
+// These legacy operator commands are SQLite-only. A successful write to a
+// shadow database would not change the PostgreSQL authority used by the API.
+function openDb(path: string) {
+  if (
+    ["DOTLOCKER_DATABASE_URL", "PLUTO_DATABASE_URL", "DATABASE_URL"].some(
+      (name) => process.env[name] !== undefined,
+    )
+  )
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "Local operator commands require SQLite mode");
+  return openServiceDb(path);
+}
+
 const dataDirOption = {
   alias: "d",
   type: "string" as const,
-  describe: "Pluto data directory (DB + ciphertext files)",
+  describe: "Dotlocker data directory (DB + ciphertext files)",
   default: process.env.DOTLOCKER_DATA_DIR ?? process.env.PLUTO_DATA_DIR ?? "/data",
 };
 
@@ -42,7 +65,7 @@ interface ServeArgs extends ServerCommonArgs {
 
 const serveCommand: CommandModule<unknown, ServeArgs> = {
   command: "serve",
-  describe: "Start the Pluto HTTP server",
+  describe: "Start the Dotlocker HTTP server",
   builder: (yargs: Argv) =>
     yargs
       .option("data", dataDirOption)
@@ -56,16 +79,79 @@ const serveCommand: CommandModule<unknown, ServeArgs> = {
         default: process.env.HOST ?? "0.0.0.0",
       }) as Argv<ServeArgs>,
   handler: async (args) => {
+    const releaseEvidence = signedReleaseEvidence(process.env.DOTLOCKER_RELEASE_EVIDENCE);
     mkdirSync(args.data, { recursive: true });
-    const db = openDb(join(args.data, "pluto.db"));
     const store = objectStoreFromEnvironment(new FileStore({ root: join(args.data, "files") }));
-    const app = await buildServer({ db, store, logger: true });
-    await app.listen({ port: args.port, host: args.host });
+    const app = await buildServer({
+      sqlitePath: join(args.data, "pluto.db"),
+      store,
+      releaseEvidence,
+      logger: true,
+    });
+    try {
+      await app.listen({ port: args.port, host: args.host });
+    } catch (error) {
+      await app.close();
+      throw error;
+    }
     // Fastify logs the listening line itself when logger=true.
   },
 };
 
 // #endregion --------------------------------------------
+
+type PreviewArgs = ServerCommonArgs & { "grace-days": number };
+const previewCommand: CommandModule<unknown, PreviewArgs> = {
+  command: "retention-preview",
+  describe: "Count retained and expired blobs across all organizations (read-only, no deletion)",
+  builder: (yargs: Argv) =>
+    yargs.option("data", dataDirOption).option("grace-days", {
+      describe: "Days to protect objects after last expiry or deletion (1–3650)",
+      type: "number",
+      default: 7,
+    }) as Argv<PreviewArgs>,
+  handler: async (args) => {
+    const store = configuredS3Store() ?? {
+      inventory: () => filesystemInventory(join(args.data, "files")),
+    };
+    const { backend, close } = await openBackend({
+      sqlitePath: join(args.data, "pluto.db"),
+      readOnlySqlite: true,
+    });
+    try {
+      const report = await retentionPreview(backend, store, { graceDays: args["grace-days"] });
+      process.stdout.write(JSON.stringify(report) + "\n");
+      if (report.missingProtected) process.exitCode = 1;
+    } finally {
+      await close();
+    }
+  },
+};
+
+const webhookWorkerCommand: CommandModule<unknown, ServerCommonArgs> = {
+  command: "webhook-worker",
+  describe:
+    "Deliver signed events using the configured database and DOTLOCKER_WEBHOOK_DESTINATIONS",
+  builder: (yargs: Argv) => yargs.option("data", dataDirOption) as Argv<ServerCommonArgs>,
+  handler: async (args) => {
+    const post = webhookTransport(process.env.DOTLOCKER_WEBHOOK_DESTINATIONS);
+    const sqlitePath = join(args.data, "pluto.db");
+    if (!databaseUrl() && !existsSync(sqlitePath))
+      throw new ConfigError("PLUTO_CONFIG_MISSING", "Missing webhook database");
+    const { backend, close } = await openBackend({ sqlitePath });
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    process.on("SIGTERM", stop);
+    process.on("SIGINT", stop);
+    try {
+      await runWebhookWorker(backend, post, controller.signal);
+    } finally {
+      process.off("SIGTERM", stop);
+      process.off("SIGINT", stop);
+      await close();
+    }
+  },
+};
 
 // #region -- pluto org -----------------------------------
 
@@ -113,7 +199,6 @@ const orgCommand: CommandModule<unknown, ServerCommonArgs> = {
 
 interface UserCreateArgs extends ServerCommonArgs {
   readonly email: string;
-  readonly password: string;
   readonly verified?: boolean;
 }
 
@@ -125,17 +210,19 @@ const userCommand: CommandModule<unknown, ServerCommonArgs> = {
       .option("data", dataDirOption)
       .command<UserCreateArgs>(
         "create <email>",
-        "Create a user with an email username",
+        "Create a standalone user (requires a private DOTLOCKER_PASSWORD binding)",
         (y) =>
           y
             .positional("email", { type: "string", demandOption: true })
-            .option("password", { type: "string", demandOption: true })
             .option("verified", { type: "boolean", default: false }),
         (args) => {
+          const password = process.env.DOTLOCKER_PASSWORD;
+          if (!password || requiresTenancy())
+            throw new ConfigError("PLUTO_CONFIG_INVALID", "Standalone password binding required");
           const db = openDb(join(args.data, "pluto.db"));
           const user = createUser(db, {
             email: args.email,
-            password: args.password,
+            password,
             verified: args.verified ?? false,
           });
           process.stdout.write(`${user.email}\tverified=${user.verifiedAt !== null}\n`);
@@ -237,6 +324,7 @@ const serviceCommand: CommandModule<unknown, ServerCommonArgs> = {
 interface TokenCreateArgs extends ServerCommonArgs {
   readonly org: string;
   readonly scope: readonly string[];
+  readonly confirmBroadWrite?: boolean;
   readonly label?: string;
   readonly expires?: string;
   readonly user?: string;
@@ -251,10 +339,14 @@ const tokenCommand: CommandModule<unknown, ServerCommonArgs> = {
       .option("data", dataDirOption)
       .command<TokenCreateArgs>(
         "create",
-        "Mint a new token (plaintext printed once)",
+        "Mint a local token to private descriptor 3 (DOTLOCKER_TOKEN_FD=3)",
         (y) =>
           y
             .option("org", { type: "string", demandOption: true })
+            .option("confirm-broad-write", {
+              type: "boolean",
+              describe: "Confirm write access across multiple runtimes or repositories",
+            })
             .option("scope", {
               type: "string",
               array: true,
@@ -275,18 +367,34 @@ const tokenCommand: CommandModule<unknown, ServerCommonArgs> = {
               describe: "Registered service this token is for, e.g. portal/api-server",
             }),
         (args) => {
-          const db = openDb(join(args.data, "pluto.db"));
+          if (requiresTenancy())
+            throw new ConfigError(
+              "PLUTO_CONFIG_INVALID",
+              "Local keys are unavailable in Tenancy mode",
+            );
+          if (!standaloneLabel.safeParse(args.label ?? "").success)
+            throw new ConfigError("PLUTO_CONFIG_INVALID", "Invalid or reserved key label");
           const scopes = args.scope.map(parseScopeArg);
-          const { plaintext } = mintToken(db, {
-            org: args.org,
-            scopes,
-            label: args.label ?? "",
-            expiresAt: parseExpiry(args.expires),
-            userEmail: args.user ?? null,
-            service: args.service ?? null,
-          });
-          process.stdout.write(`${plaintext}\n`);
-          process.stderr.write("(this is the only time the token is shown — store it now)\n");
+          reviewKeyScopes(args.org, scopes, args.confirmBroadWrite);
+          requirePrivateOutput(process.env.DOTLOCKER_TOKEN_FD, fstatSync, process.getuid?.());
+          const db = openDb(join(args.data, "pluto.db"));
+          try {
+            db.transaction(() => {
+              if (args.user !== undefined)
+                requireKeyGrants(scopes, listUserGrants(db, args.user, args.org));
+              const { plaintext } = mintToken(db, {
+                org: args.org,
+                scopes,
+                label: args.label ?? "",
+                expiresAt: parseExpiry(args.expires),
+                userEmail: args.user ?? null,
+                service: args.service ?? null,
+              });
+              writeFileSync(3, plaintext);
+            }).immediate();
+          } finally {
+            db.close();
+          }
         },
       )
       .command<ServerCommonArgs & { readonly org: string }>(
@@ -302,7 +410,7 @@ const tokenCommand: CommandModule<unknown, ServerCommonArgs> = {
                 ? "expired"
                 : "active";
             process.stdout.write(
-              `${t.id}\t${status}\t${t.service ?? "-"}\t${t.userEmail ?? "-"}\t${t.label || "(no label)"}\n`,
+              `${t.id}\t${status}\t${t.service ?? "-"}\t${t.userEmail ?? "-"}\t${t.label.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ") || "(no label)"}\n`,
             );
           }
         },
@@ -336,7 +444,17 @@ const grantCommand: CommandModule<unknown, ServerCommonArgs> = {
   builder: (yargs: Argv) =>
     yargs
       .option("data", dataDirOption)
-      .command<ServerCommonArgs & { readonly email: string; readonly org: string }>(
+      .option("confirm-broad-write", {
+        type: "boolean",
+        describe: "Confirm granting organization admin or repository-wide write access",
+      })
+      .command<
+        ServerCommonArgs & {
+          readonly email: string;
+          readonly org: string;
+          readonly confirmBroadWrite?: boolean;
+        }
+      >(
         "org-admin <email>",
         "Grant org-admin access",
         (y) =>
@@ -344,6 +462,7 @@ const grantCommand: CommandModule<unknown, ServerCommonArgs> = {
             .positional("email", { type: "string", demandOption: true })
             .option("org", { type: "string", demandOption: true }),
         (args) => {
+          requireBroadWriteConfirmation(args.confirmBroadWrite);
           const db = openDb(join(args.data, "pluto.db"));
           const grant = grantOrgAdmin(db, args.email, args.org);
           process.stdout.write(`${grant.email}\t${grant.org}\torg_admin\n`);
@@ -355,6 +474,7 @@ const grantCommand: CommandModule<unknown, ServerCommonArgs> = {
           readonly org: string;
           readonly repo: string;
           readonly access: GrantAccess;
+          readonly confirmBroadWrite?: boolean;
         }
       >(
         "repo <email>",
@@ -370,6 +490,7 @@ const grantCommand: CommandModule<unknown, ServerCommonArgs> = {
               demandOption: true,
             }),
         (args) => {
+          if (args.access !== "read") requireBroadWriteConfirmation(args.confirmBroadWrite);
           const db = openDb(join(args.data, "pluto.db"));
           const grant = grantRepo(db, {
             email: args.email,
@@ -467,6 +588,8 @@ const grantCommand: CommandModule<unknown, ServerCommonArgs> = {
 
 export const operatorCommands: ReadonlyArray<CommandModule<unknown, never>> = [
   serveCommand as unknown as CommandModule<unknown, never>,
+  webhookWorkerCommand as unknown as CommandModule<unknown, never>,
+  previewCommand as unknown as CommandModule<unknown, never>,
   orgCommand as unknown as CommandModule<unknown, never>,
   userCommand as unknown as CommandModule<unknown, never>,
   serviceCommand as unknown as CommandModule<unknown, never>,
@@ -517,6 +640,8 @@ function parseExpiry(s: string | undefined): number | null {
           : unit === "d"
             ? 86_400_000
             : 31_536_000_000; // y
+  if (!Number.isSafeInteger(n) || n <= 0 || n * ms > 315360000000)
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "Invalid key lifetime");
   return Date.now() + n * ms;
 }
 

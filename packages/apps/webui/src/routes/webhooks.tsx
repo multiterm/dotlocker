@@ -1,11 +1,11 @@
 import { createRoute } from "@tanstack/react-router";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Card, Input, Label, Separator, Text } from "@dotlocker/ui";
 import { SettingsLayoutRoute } from "./settings-layout";
 import { Dialog } from "~webui/components/Dialog";
 import { useSession } from "~webui/lib/session";
-import { errorMessage } from "~webui/lib/errors";
-import type { WebhookDelivery, WebhookRecord } from "~webui/lib/api";
+import { WebhookDeliveryHistory } from "~webui/features/settings/WebhookDeliveryHistory";
 
 export const WebhooksRoute = createRoute({
   getParentRoute: () => SettingsLayoutRoute,
@@ -19,16 +19,25 @@ const eventOptions = [
   ["put", "File uploads"],
   ["delete", "File deletions"],
   ["deny", "Policy denials"],
-  ["auth_fail", "Authentication failures"],
   ["warning", "Source warnings"],
+  ["access_request", "Temporary access requests"],
   ["token", "API-key lifecycle"],
   ["grant", "Access grants"],
 ] as const;
 
 function WebhooksPage() {
-  const { api } = useSession();
-  const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
-  const [deliveries, setDeliveries] = useState<Record<string, WebhookDelivery[]>>({});
+  const { api, org, me } = useSession();
+  const client = useQueryClient();
+  const queryKey = ["webhooks", org, me?.token.id];
+  const endpoints = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api.webhooks(signal),
+    enabled: !!me && org === me.token.org,
+  });
+  const webhooks = endpoints.isError
+    ? []
+    : (endpoints.data?.webhooks.filter((item) => item.org === org) ?? []);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<string[]>(["version"]);
@@ -36,32 +45,36 @@ function WebhooksPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      setWebhooks((await api.webhooks()).webhooks);
-      setError("");
-    } catch (reason) {
-      setError(`Webhooks are available to organization administrators. ${errorMessage(reason)}`);
-    }
-  }, [api]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const change = useMutation({
+    mutationFn: async ({ id, enabled }: { id: string; enabled?: boolean }) => {
+      if (enabled === undefined) await api.deleteWebhook(id);
+      else await api.updateWebhook(id, { enabled });
+    },
+    onSuccess: async (_, { id }) => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey }),
+        client.invalidateQueries({ queryKey: ["deliveries", org, me?.token.id, id] }),
+      ]);
+    },
+  });
 
   const create = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setError("");
     try {
+      // Do not put the one-time signing secret in the query or mutation cache.
       const result = await api.createWebhook({ name, url, events });
+      if (result.webhook.org !== org) throw new Error("Organization changed");
       setSecret(result.secret);
       setName("");
       setUrl("");
       setEvents(["version"]);
-      await load();
-    } catch (reason) {
-      setError(`Could not create webhook. ${errorMessage(reason)}`);
+      await client.invalidateQueries({ queryKey });
+    } catch {
+      setError(
+        "Could not create webhook. Check administrator access and use a valid HTTPS endpoint.",
+      );
     } finally {
       setBusy(false);
     }
@@ -73,15 +86,6 @@ function WebhooksPage() {
     );
   };
 
-  const showDeliveries = async (webhook: WebhookRecord) => {
-    try {
-      const result = await api.webhookDeliveries(webhook.id);
-      setDeliveries((current) => ({ ...current, [webhook.id]: result.deliveries }));
-    } catch (reason) {
-      setError(`Could not load deliveries. ${errorMessage(reason)}`);
-    }
-  };
-
   return (
     <div className="grid gap-5">
       <Card>
@@ -89,7 +93,8 @@ function WebhooksPage() {
           Add endpoint
         </Text>
         <Text className="mt-1 max-w-2xl text-[var(--pl-muted)]">
-          dot.locker signs each JSON payload with HMAC-SHA256. Production endpoints must use HTTPS.
+          Use an HTTPS URL without credentials, a query, or a fragment. The delivery worker signs
+          each event with HMAC-SHA256 and sends only to destinations approved by an operator.
         </Text>
         <Separator className="my-5" />
         <form onSubmit={(event) => void create(event)} className="grid gap-4">
@@ -134,9 +139,21 @@ function WebhooksPage() {
               ))}
             </div>
           </fieldset>
-          {error && <Text className="text-[var(--pl-danger)]">{error}</Text>}
+          {endpoints.isError && (
+            <p role="alert">
+              Could not load webhooks. Organization administrator access is required.
+            </p>
+          )}
+          {change.isError && (
+            <p role="alert">Could not update the endpoint. Check access and refresh.</p>
+          )}
+          {error && (
+            <p role="alert" className="text-[var(--pl-danger)]">
+              {error}
+            </p>
+          )}
           <div>
-            <Button type="submit" disabled={busy || events.length === 0}>
+            <Button type="submit" disabled={busy || events.length === 0 || !endpoints.isSuccess}>
               {busy ? "Creating…" : "Add webhook"}
             </Button>
           </div>
@@ -160,7 +177,7 @@ function WebhooksPage() {
                   )}
                 </div>
                 <Text className="mt-1 break-all font-mono text-xs text-[var(--pl-muted)]">
-                  {webhook.url}
+                  {webhook.url || "Legacy URL hidden. Replace this endpoint before use."}
                 </Text>
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   {webhook.events.map((event) => (
@@ -171,60 +188,39 @@ function WebhooksPage() {
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" size="sm" onClick={() => void showDeliveries(webhook)}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  aria-expanded={expanded === webhook.id}
+                  onClick={() => setExpanded(expanded === webhook.id ? null : webhook.id)}
+                >
                   Deliveries
                 </Button>
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() =>
-                    void api.updateWebhook(webhook.id, { enabled: !webhook.enabled }).then(load)
-                  }
+                  disabled={change.isPending}
+                  onClick={() => change.mutate({ id: webhook.id, enabled: !webhook.enabled })}
                 >
                   {webhook.enabled ? "Pause" : "Enable"}
                 </Button>
                 <Button
                   variant="destructive"
                   size="sm"
+                  disabled={change.isPending}
                   onClick={() => {
-                    if (confirm(`Delete ${webhook.name}?`))
-                      void api.deleteWebhook(webhook.id).then(load);
+                    if (confirm(`Delete ${webhook.name} and its delivery history?`))
+                      change.mutate({ id: webhook.id });
                   }}
                 >
                   Delete
                 </Button>
               </div>
             </div>
-            {deliveries[webhook.id] && (
-              <div className="mt-4 overflow-x-auto rounded-[var(--pl-radius-xs)] border border-[var(--pl-line)]">
-                <table className="w-full min-w-[620px] border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[var(--pl-line)] bg-[var(--pl-surface)]">
-                      <th className="p-3">Event</th>
-                      <th className="p-3">Status</th>
-                      <th className="p-3">Response</th>
-                      <th className="p-3">Created</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {deliveries[webhook.id]!.map((delivery) => (
-                      <tr
-                        key={delivery.id}
-                        className="border-b border-[var(--pl-line)] last:border-0"
-                      >
-                        <td className="p-3 font-mono">{delivery.event}</td>
-                        <td className="p-3">{delivery.status}</td>
-                        <td className="p-3">{delivery.responseStatus ?? delivery.error ?? "—"}</td>
-                        <td className="p-3">{new Date(delivery.createdAt).toLocaleString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            {expanded === webhook.id && <WebhookDeliveryHistory webhook={webhook} />}
           </Card>
         ))}
-        {!webhooks.length && !error && (
+        {!webhooks.length && endpoints.isSuccess && !error && (
           <Card className="py-12 text-center">
             <Text className="font-semibold">No webhook endpoints yet</Text>
             <Text className="mt-1 text-[var(--pl-muted)]">

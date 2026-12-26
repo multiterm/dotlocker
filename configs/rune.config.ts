@@ -11,10 +11,7 @@ export default {
     namespace: "multiterm-dotlocker",
   },
   scripts: {
-    build: [
-      "tsc -p configs/tsconfig.build.json",
-      "tsc-alias -p configs/tsconfig.build.json",
-    ],
+    build: ["tsc -p configs/tsconfig.build.json", "tsc-alias -p configs/tsconfig.build.json"],
     dev: "tsc -p configs/tsconfig.build.json --watch",
     test: "vitest run --config configs/vitest.config.ts",
     "test:coverage": "vitest run --config configs/vitest.config.ts --coverage",

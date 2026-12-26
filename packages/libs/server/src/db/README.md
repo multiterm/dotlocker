@@ -1,18 +1,21 @@
-# Pluto DB layer
+# Dotlocker database contract
 
-Pluto currently runs production auth and metadata through the legacy SQLite adapter exported from `src/server/db.ts`.
+`serve` checks the installed schema. It does not upgrade existing SQLite databases or run PostgreSQL DDL. Isolated development may initialize a new empty SQLite store. An older or damaged schema must be reviewed separately, not repaired by restarting the service.
 
-The target auth architecture is Postgres + Drizzle:
+- SQLite: `openServiceDb` checks schema version **6** and required columns. `openDb` remains the explicit initialization and upgrade API. Upgrading from version 3 adds scoped upload tracking, share digests and restore provenance. Old links without a digest are not automatically rebound. Version 6 adds delivery destination hashes, attempts, availability, leases and an availability index. The upgrade runs in an immediate transaction and refuses a newer version.
+- PostgreSQL: `openPostgresDb` checks compatibility with a zero-row query. `migratePostgres` is a separate administrative API for an already authorized connection. Service credentials should not own schema changes. Managed access to PostgreSQL does not imply access to the separate object store.
+- The service and separately started worker use one metadata authority. A configured PostgreSQL URL selects PostgreSQL for identity, grants, sessions, file metadata, snapshots, shares, audit and webhook state; the service does not need a shadow SQLite database. A blank or invalid binding is not a request for local mode. Legacy user, grant, service, org and token commands still require SQLite. `retention-preview` reads an existing database; it never initializes one.
+- The built-in HTTP adapters commit draft mutations, publication, sharing, session issuance/revocation/switching, key management, access changes and endpoint administration with their audit and matching outbox rows. This is **not** a distributed transaction with object storage or Keyname. Legacy injected adapters without a shared transaction still have separate writes and awaited auditing. Authentication never binds a legacy subject or bootstraps ownership. Separately reviewed provisioning and direct low-level operator functions are not covered by the HTTP transaction boundary.
+- Do not assign a destination to pre-upgrade deliveries based on current endpoint settings. Unverified pending rows are quarantined and cannot be claimed or replayed. Back up original endpoint secrets and outbox state privately; never print them in migration reports. See [worker and retention operations](../../../../../docs/OPERATIONS.md).
 
-- `schema.ts` defines the Postgres tables, including `auth_tokens` and `refresh_tokens`.
-- `postgres.ts` creates a Drizzle client from `PLUTO_DATABASE_URL` or `DATABASE_URL`.
+Before an authorized upgrade, preserve a transactionally consistent backup of the database and referenced objects, stop conflicting writers and rehearse recovery against a disposable copy. Verify head and history identity, draft digests, authorization and object reads before resuming writes. A failed transaction must leave the prior schema intact. For a rollback after a committed change, restore a consistent backup into an isolated replacement and verify the matching application revision; do not delete columns or rewrite history in place. Any writes since the backup require separate reconciliation.
 
-Migration plan:
+## Transfer limitations
 
-1. Keep filesystem blobs on disk.
-2. Move users, grants, auth tokens, refresh tokens, file metadata, services, and audit to Postgres.
-3. Replace the current `tokens` session table with `auth_tokens` + `refresh_tokens`.
-4. Use HttpOnly cookies for browser auth and bearer tokens for CLI/agents.
-5. Keep path authorization grant-based and always evaluated from Postgres.
+Neither historical importer is a v6 transfer. `scripts/workflow/migrate-sqlite-to-postgres.ts` can skip missing source tables, preflights only a subset of target identities, and omits share/upload records, restore links and newer delivery state. It is not a safe upgrade, data ownership decision or recovery workflow. See [migration prerequisites](../../../../../docs/MIGRATING-FROM-PLUTO.md#identity-and-storage-cutover-prerequisites).
 
-Current runtime behavior is still SQLite until the server repositories are swapped to Drizzle-backed implementations.
+`scripts/workflow/migrate-object-storage.mjs` is a historical object/file/version importer, **not** a v6 authority migration. It does not preserve restore provenance, scoped uploads, public-link bindings, identity and access data, audit or delivery state. It walks a legacy file tree and updates target heads. Do not run it as an upgrade, restart or parity check. A separate reviewed transfer must preflight eligible ciphertext and namespace ownership, preserve all relationships and quarantine state, reconcile target collisions, and verify counts, digests and rollback in isolation before any cutover.
+
+## Local evidence
+
+Run `env -i PATH="$PATH" HOME="$HOME" CI=1 node_modules/.bin/rune test-storage` at the repository root. The runner uses temporary SQLite/filesystem data and independent writer threads. For backend parity it needs installed `initdb` and `postgres` (target PostgreSQL 16) plus a compatible `minio` server on `PATH`. It creates its own private PostgreSQL socket, random bucket, loopback endpoint and temporary credentials. Do not supply service URLs, live buckets or deployed credentials. Missing executables fail the gate, even if the SQLite subset passes. A disposable MinIO run is not live Garage qualification.

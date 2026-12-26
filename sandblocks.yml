@@ -3,11 +3,14 @@ name: dotlocker
 
 workspace:
   image: node:22-bookworm
-  setup: [corepack, pnpm, install, --frozen-lockfile, --config.minimumReleaseAge=0]
+  setup: [node, scripts/workflow/quality-step.mjs, setup]
 
 tasks:
+  quality-static:
+    command: [node, scripts/workflow/quality-step.mjs, quality-static]
+    timeout: 20m
   build:
-    command: [corepack, pnpm, exec, rune, build]
+    command: [node, scripts/workflow/quality-step.mjs, build]
     timeout: 20m
     outputs:
       - packages/apps/site/dist
@@ -18,11 +21,18 @@ tasks:
       - packages/libs/shared/dist
       - packages/libs/ui/dist
       - packages/libs/ui-shared/dist
+      - packages/apps/mcp/dist
+  validate-runtime:
+    command: [node, scripts/workflow/quality-step.mjs, validate-runtime]
+    timeout: 20m
 
 services:
   dotlocker:
     root: packages/libs/cli
     command: [node, ../../../scripts/workflow/sandblocks-start.mjs]
+    development:
+      command: [node, --watch, ../../../scripts/workflow/development-start.mjs]
+      health: /v1/health
     port: 3000
     health: /v1/health
     resources: { memory: 2g, cpus: "2" }
@@ -34,19 +44,18 @@ checks:
     resources: { memory: 512m, cpus: "1" }
 
 environments:
+  development:
+    mode: development
+    managedEnvironment: dev
+    pipeline: [quality-static, build, validate-runtime]
+    services: [dotlocker]
+    checks: [dotlocker-health]
+    routing: { sso: true }
   preview:
-    pipeline: [build]
+    pipeline: [quality-static, build, validate-runtime]
     services: [dotlocker]
     checks: [dotlocker-health]
-    routing:
-      baseDomain: dotlocker.dev
-      sso: true
   production:
-    pipeline: [build]
+    pipeline: [quality-static, build, validate-runtime]
     services: [dotlocker]
     checks: [dotlocker-health]
-    routing:
-      baseDomain: dotlocker.sh
-      stableDomains:
-        dotlocker: [dotlocker.dev, dotlocker.sh]
-      sso: true

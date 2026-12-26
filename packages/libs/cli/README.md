@@ -1,303 +1,59 @@
 # @dotlocker/dotlocker
 
-> Self-hosted, multi-tenant file-sync server for organization/repository runtime files.
+The full CLI, Fastify service and TypeScript SDK for versioned runtime configuration. The `pluto` binary is a compatibility alias. Client code can import `@dotlocker/dotlocker/client`; operators can import `@dotlocker/dotlocker/server`. This guide describes the accompanying artifact, not proof of a deployed version. See [SPEC.md](./SPEC.md) and [SKILL.md](./SKILL.md).
 
-dot.locker stores and serves bytes exactly as provided. It does **not** know or care whether files are plaintext, encrypted, JSON, env files, certificates, manifests, or any other format. If encryption is needed, encrypt before `dotlocker push` and decrypt after `dotlocker pull` in your own application/runtime layer.
+## Consumer setup
 
-Files are addressed by:
-
-```txt
-<org>/<repo>/<runtime>/<relative-file-path>
-```
-
-The client syncs a local target directory, defaulting to `.locker`:
-
-- `dotlocker push` uploads files for the selected runtime from the target directory.
-- `dotlocker pull` downloads every file for the resolved `org/repo/runtime` and writes them into the target directory without runtime prefixes.
-
-## Install
+Install a reviewed version with `pnpm add -D @dotlocker/dotlocker`. In a trusted workspace, preview a configuration without creating files:
 
 ```sh
-pnpm add -D @dotlocker/dotlocker
+pnpm exec dotlocker init --profile sandblocks --org acme --repo portal \
+  --server https://locker.example.invalid --dry-run --json
 ```
 
-The same `dotlocker` binary runs as the server and as the workspace client.
-
-## Server quickstart
-
-```sh
-# Persist /data in a volume.
-docker run -d --name dotlocker -p 3000:3000 -v dotlocker-data:/data ghcr.io/super-repo/dotlocker:latest
-
-# Create an org.
-docker exec -it dotlocker dotlocker org create acme
-
-# Mint a repo/runtime scoped token.
-docker exec -it dotlocker dotlocker token create \
-  --org acme \
-  --scope 'acme/portal/**:read' \
-  --scope 'acme/portal/**:write' \
-  --label 'portal-sync' \
-  --expires 30d
-```
-
-The plaintext token is printed once. Store it securely.
-
-## Workspace quickstart
-
-```sh
-export DOTLOCKER_TOKEN=plt_xxxx
-
-# dotlocker.config.json, dotlocker.config.ts, etc.
-dotlocker init
-
-# Upload all files from .locker to acme/portal/<runtime>/...
-dotlocker push
-
-# Pull all files for acme/portal/<runtime>/... into .locker, replacing the directory.
-dotlocker pull
-
-# Sync every runtime file this token can read into .locker/<runtime>/...
-dotlocker sync
-
-# Pull, then run a process.
-dotlocker exec -- node app.js
-
-dotlocker status
-```
-
-## Configuration
-
-Committed config files must not contain tokens.
+Replace the placeholder origin with the approved service before writing configuration or binding credentials. Repeat without `--dry-run` to create `config/dotlocker.config.ts` and `config/dotlocker-runtime.json`. Choose unique mapping values for the repository, for example:
 
 ```ts
-import { defineConfig } from '@dotlocker/dotlocker/client'
+import { defineConfig } from "@dotlocker/dotlocker/client";
 
 export default defineConfig({
-  server: 'https://dotlocker.example.com',
-  org: 'acme',
-  repo: 'portal',
-  targetDir: '.locker', // optional; default is .locker
-  autoDetect: true,
-  runtimeMap: {
-    development: 'dev',
-    production: 'prod',
-    preview: 'preview',
-  },
-})
+  profile: "sandblocks",
+  server: "https://locker.example.invalid",
+  org: "acme",
+  repo: "portal",
+  targetDir: ".locker",
+  runtimeMap: { development: "dev", preview: "preview", production: "prod" },
+  required: ["EXAMPLE"],
+});
 ```
 
-Resolution order:
+Use `SANDBLOCKS_RUNTIME=preview` or an agreeing explicit selection. With the managed profile, `NODE_ENV` does not choose the runtime. Keep private credentials out of config and command arguments. Use a private `DOTLOCKER_TOKEN` binding only during authorized transport. Do not expose it to installers, builds or application startup. Never transfer `.env.keys`, private credentials or plaintext application secrets.
 
-| Field | Sources |
-|---|---|
-| `server` | `--server`, `DOTLOCKER_SERVER`, config, local `.locker`, prompt |
-| `token` | `--token`, `DOTLOCKER_TOKEN`, local `.locker.local.json` or legacy file `.locker`, prompt |
-| `org` | `--org`, `DOTLOCKER_ORG`, config, local `.locker`, prompt |
-| `repo` | `--repo`, `DOTLOCKER_REPO`, config, local `.locker`, prompt |
-| `runtime` | `--runtime`, `DOTLOCKER_RUNTIME`, config, `runtimeMap[NODE_ENV]`, default `default` |
-| `targetDir` | `--target-dir`, `DOTLOCKER_TARGET_DIR`, config, local `.locker`, default `.locker` |
+| Command | Contract |
+| --- | --- |
+| `doctor --json` | Local selection, target and missing binding names. Add `--inspect-prepared` to inspect the managed `.env` offline. Read `schema.state` (`missing`, `policy-failed`, `missing-required` or `matches`), missing configured names and additional-name count. Exit 0 means the report ran, not that a file passed or decrypted. |
+| `setup <integration> --json` | Read-only review of the authorized head, permissions, commands and a nonsecret preview. Choose `sandblocks`, `envx`, `rune`, `github-actions`, `docker`, `kubernetes` or `mcp`. MCP needs metadata only. Do not use a non-`.env` snapshot for managed startup. |
+| `status --json`, `capabilities --json` | Authorized published head, liveness and read-only preparation requirements. Publication is not inferred. |
+| `plan [dir] --json` | Read-only local policy check and manifest comparison. Review `treeHash` and `expectedVersion`. |
+| `push [dir] --expected-version <parent>` | Stage and publish; use `empty` for first publication. Managed pushes require the reviewed parent. Not available to Tenancy project keys. |
+| `versions`, `diff <from> <to>`, `drift` | History, changed paths and prepared/running evidence. Unknown is not a successful activation. |
+| `pull --version <ref>` | Resolve an exact or unique reference, validate all bytes, then activate. Use a reviewed full hash for deployments. |
+| `sync` | Managed: pull only the selected head. Unmanaged: prepare readable published runtimes in runtime subdirectories, requiring their manifests. |
+| `stage [dir]` | Validate local inputs and stage offline. Not evidence of a published version. |
+| `exec --version <ref> -- <program> [args...]` | Pull before starting a child with an allowlisted environment. No automatic decryption or transport credential forwarding. |
+| `rollback <ref> --expected-version <parent>` | Restore a reviewed historical tree against the current parent, never move routes or delete history. |
 
-A machine-local `.locker.local.json` file may contain secrets and must be gitignored. Legacy file `.locker` is still read only when it is a file; the default `.locker/` target directory takes precedence for file sync.
+Managed source example: `input/.env.preview` or `input/preview/.env`, never both. Use already encrypted assignments. Managed activation writes `<targetDir>/<runtime>/.env` and `<targetDir>/.dotlocker-receipts/<runtime>.json`. Check `preparedRuntime(config, reviewedHash)` at start. Give EnvX only the exact file and a separate private key source; disable cascading and overrides, reject missing or undecrypted values, and validate the application before reporting it running.
 
-```jsonc
-{
-  "server": "https://dotlocker.example.com",
-  "org": "acme",
-  "repo": "portal",
-  "runtime": "preview",
-  "targetDir": ".locker",
-  "token": "plt_..."
-}
-```
+`--config` must point to an existing file. `--server`, `--org`, `--repo`, `--runtime` and `--target-dir` select nonsecret fields. JSON command failures go to stderr: exit 2 for configuration/invalid input, 3 for authentication or authorization, 4 for conflict, 1 for other failures. `exec` propagates the child's exit status. Treat paths, variable names and diagnostics as private metadata.
 
-## Sync model
+## Operators
 
-Given:
+`dotlocker serve` starts HTTP and the dashboard. For a fresh, isolated local instance use an empty private `DOTLOCKER_DATA_DIR`, no database or S3 bindings and loopback only. Back up and review existing schemas separately. SQLite provisioning commands (`org`, `user`, `grant`, `service`, `token`) are not PostgreSQL migrations or app-scoped access management.
 
-```txt
-.locker/
-  config/app.json
-  secrets.enc
-  certs/tls.crt
-```
+- Scoped humans need a verified prebound Keyname subject, a local session, current proof and app-scoped Tenancy authorization. Project credentials require independent online verification, project mapping and operation/path grants. No implicit email or first-user linking.
+- For standalone issuance only, the parent must privately open descriptor 3 and set `DOTLOCKER_TOKEN_FD=3` for `token create`. `login` requires the separately enabled legacy flow, a private `DOTLOCKER_PASSWORD` binding and `DOTLOCKER_LOGIN_FD=3`. Never redirect descriptor 3 to the terminal or standard output/error. `user create` also reads the private password binding. Confirm broad grants or write scopes with `--confirm-broad-write` only after review.
+- `serve` can verify independent signed preparation and process observations via `DOTLOCKER_RELEASE_EVIDENCE`. No collector is configured by default. Only public observer keys belong in the verification policy.
+- `webhook-worker` sends pending events; do not start it as a check. `retention-preview` is an aggregate read-only inventory. `/v1/health` and `/v1/ready` do not prove authorization or activation.
 
-With `org=acme`, `repo=portal`, `runtime=preview`, `dotlocker push` uploads:
-
-```txt
-acme/portal/preview/config/app.json
-acme/portal/preview/secrets.enc
-acme/portal/preview/certs/tls.crt
-```
-
-Runtime selection rules for `dotlocker push`:
-
-- Files inside `<targetDir>/<runtime>/...` are uploaded with the runtime directory stripped.
-- Root files named `<runtime>.<name>` are uploaded with the runtime prefix stripped.
-- Root files named `<name>.<runtime>` are uploaded with the runtime suffix stripped. This supports env-style files such as `.env.preview -> .env`.
-- Unprefixed files are also uploaded for the selected runtime.
-- Known non-selected runtime directories/prefixes/suffixes such as `dev/`, `prod.`, `.preview`, and values from `runtimeMap` are ignored.
-- If an unprefixed base file and a runtime-specific file map to the same output, the runtime-specific file wins. If two equally-specific runtime files collide, dot.locker errors.
-
-Example for `runtime=preview`:
-
-```txt
-.locker/config/app.json       -> acme/portal/preview/config/app.json
-.locker/preview/secrets.enc   -> acme/portal/preview/secrets.enc
-.locker/preview.flags.json    -> acme/portal/preview/flags.json
-.locker/.env.preview          -> acme/portal/preview/.env
-.locker/prod/secrets.enc      -> ignored
-.locker/.env.prod             -> ignored
-```
-
-`dotlocker pull` lists the remote runtime prefix and writes files back without runtime prefixes:
-
-```txt
-acme/portal/preview/config/app.json -> .locker/config/app.json
-acme/portal/preview/secrets.enc     -> .locker/secrets.enc
-```
-
-Pulls overwrite files they download, but they do not delete unrelated files in the target directory. After each pull, dot.locker writes `.locker/dotlocker-details.json` with metadata including `mode`, `cloudGenerated`, `updatedAt`, `pulledAt`, `username`, `org`, `repo`, `runtime`, `fileCount`, `totalBytes`, and the pulled file list. `username` is only included for cloud-generated pull/sync details. `dotlocker-details.json` is local metadata and is excluded from `dotlocker push`.
-
-## Cloud sync and runtime gating
-
-`dotlocker sync` pulls every file under `<org>/<repo>/...` that the token can read and preserves the cloud runtime directory layout locally:
-
-```txt
-acme/portal/dev/.env     -> .locker/dev/.env
-acme/portal/preview/.env -> .locker/preview/.env
-acme/portal/prod/.env    -> .locker/prod/.env
-```
-
-Access is controlled by token scopes:
-
-```sh
-# Organization admin: all repos and all runtimes in the org.
-dotlocker token create --org acme --scope 'acme/**:read' --scope 'acme/**:write' --label org-admin
-
-# Repo admin: all runtimes for one repo.
-dotlocker token create --org acme --scope 'acme/portal/**:read' --scope 'acme/portal/**:write' --label portal-admin
-
-# Runtime-limited user: preview only for one repo.
-dotlocker token create --org acme --scope 'acme/portal/preview/**:read' --label portal-preview-reader
-```
-
-Tokens may also be associated with a verified user via `--user <email>` for operator/audit metadata. Admins can grant access either with the operator CLI or over the API using an org-admin authenticated token.
-
-Operator CLI:
-
-```sh
-dotlocker grant org-admin admin@example.com --org acme
-dotlocker grant repo dev@example.com --org acme --repo portal --access read
-dotlocker grant runtime qa@example.com --org acme --repo portal --runtime preview --access read
-dotlocker grant list qa@example.com --org acme
-```
-
-## Framework-only mode
-
-You can use dot.locker without the cloud server as a local runtime-file staging framework:
-
-```sh
-dotlocker stage --runtime preview
-```
-
-`stage` applies the same runtime selection rules as `push`, but writes the selected files back to unprefixed root paths locally and never contacts the server. This lets a repo organize files by runtime while applications consume stable paths.
-
-```txt
-.locker/config/app.json       -> .locker/config/app.json
-.locker/preview/secrets.enc   -> .locker/secrets.enc
-.locker/preview.flags.json    -> .locker/flags.json
-.locker/prod/secrets.enc      -> ignored
-```
-
-`stage` also writes `.locker/dotlocker-details.json` with `mode: "stage"`, `cloudGenerated: false`, and the same non-cloud metrics as cloud pulls.
-
-## CLI
-
-### Server-side
-
-| Command | Purpose |
-|---|---|
-| `dotlocker serve` | Start the HTTP server |
-| `dotlocker org create <name>` | Create an organization namespace |
-| `dotlocker org list` | List organizations |
-| `dotlocker token create --org --scope --label --expires` | Mint a scoped bearer token |
-| `dotlocker token list --org <org>` | List tokens |
-| `dotlocker token revoke <id>` | Revoke a token |
-| `dotlocker user ...`, `dotlocker service ...` | Optional operator metadata/source-warning helpers |
-
-### Workspace-side
-
-| Command | Purpose |
-|---|---|
-| `dotlocker init` | Write `dotlocker.config.json` |
-| `dotlocker push [dir]` | Upload runtime-selected files in `dir` or `targetDir` |
-| `dotlocker pull [--out <dir>]` | Cloud pull one runtime into `targetDir` or `--out` as unprefixed files |
-| `dotlocker sync [--out <dir>]` | Cloud sync all readable repo/runtime files into runtime directories |
-| `dotlocker stage [dir] [--out <dir>]` | Framework-only local runtime staging; reads from `dir` or `targetDir`, writes to `targetDir` unless `--out` is provided; no server required |
-| `dotlocker exec -- <cmd>` | Pull then execute a command |
-| `dotlocker status` | Print resolved config and server health |
-
-All client commands accept `--server`, `--token`, `--org`, `--repo`, `--runtime`, `--target-dir`, and `--config`.
-
-## Web UI
-
-dot.locker serves its dashboard at `/`. Interactive sign-in uses Keyname's `auth.js` in-app modal; dot.locker verifies the resulting Keyname access token server-side and retains its existing grants, scoped API tokens, accounts, and saved files. The modal handles per-user origin consent without a manually managed application allowlist.
-
-## HTTP API
-
-| Route | Purpose |
-|---|---|
-| `GET /v1/health` | Health check, no auth |
-| `POST /v1/auth/keyname/session` | Verify an auth.js modal access token and establish a dot.locker session |
-| `POST /v1/auth/login` | Disabled legacy flow unless `DOTLOCKER_ENABLE_LEGACY_AUTH=true` |
-| `POST /v1/auth/tailscale` | Disabled legacy flow unless both legacy and Tailscale flags are enabled |
-| `GET /v1/me` | Inspect token identity, scopes, and user grants |
-| `GET /v1/tokens` | List own tokens, or org tokens for org admins |
-| `POST /v1/tokens` | Mint a scoped API token limited to the caller's grants |
-| `DELETE /v1/tokens/<id>` | Revoke own token, or any org token for org admins |
-| `POST /v1/users` | Org admin provisions an email for Keyname identity linking |
-| `POST /v1/users/verify` | Legacy account verification retained for compatibility |
-| `POST /v1/mfa/totp/setup` | Retired; MFA is managed by Keyname |
-| `POST /v1/mfa/totp/enable` | Retired; MFA is managed by Keyname |
-| `GET /v1/grants/<org>` | Org admin lists grants |
-| `DELETE /v1/grants` | Org admin revokes a grant |
-| `POST /v1/grants/org-admin` | Org admin grants org admin access |
-| `POST /v1/grants/repo` | Org admin grants repo access |
-| `POST /v1/grants/runtime` | Org admin grants runtime access |
-| `GET /v1/files/<org>/<repo>/<runtime>/<path>` | Download raw bytes |
-| `PUT /v1/files/<org>/<repo>/<runtime>/<path>` | Upload raw bytes, `application/octet-stream`; updates file metadata |
-| `DELETE /v1/files/<org>/<repo>/<runtime>/<path>` | Tombstone file metadata; blob removal is planned |
-| `GET /v1/files-meta/<org>/<repo>/<runtime>` | List DB metadata visible to this token |
-| `GET /v1/audit/<org>` | Org admin reads recent audit events |
-| `GET /v1/resolve/<org>/<repo>/<runtime>` | List visible files under the runtime prefix |
-| `GET /v1/resolve/<org>/<repo>` | List visible files across all readable runtimes for `dotlocker sync` |
-
-## Scope grammar
-
-Scopes match full storage paths:
-
-- `*` matches exactly one path segment.
-- `**` matches one or more trailing segments and must be the final token.
-- Scopes must start with the token org.
-- Traversal, absolute paths, empty path segments, unsupported glob syntax, and non-normalized unicode are rejected.
-
-Examples:
-
-```sh
---scope 'acme/portal/prod/**:read'
---scope 'acme/portal/preview/**:write'
---scope 'acme/portal/*/config.json:read'
-```
-
-## Security notes
-
-- dot.locker stores bytes verbatim; encryption is caller-owned.
-- Use TLS at the reverse proxy/load balancer.
-- Keep tokens short-lived and scope them to the narrowest repo/runtime prefix possible.
-- The server enforces org isolation and path normalization before touching disk.
-- `PUT` requires `application/octet-stream`; responses are marked `Cache-Control: no-store`.
-
-## License
-
-MIT
+[Operations and migration documentation](https://github.com/multiterm/dotlocker/tree/develop/docs) · MIT

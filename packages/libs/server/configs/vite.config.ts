@@ -10,7 +10,7 @@ const src = resolve(pkgRoot, "src");
 
 const NODE_BUILTINS = new Set<string>([
   ...builtinModules,
-  ...builtinModules.map(m => `node:${m}`),
+  ...builtinModules.map((m) => `node:${m}`),
 ]);
 
 export default defineConfig({
@@ -37,7 +37,7 @@ export default defineConfig({
       },
     },
     rollupOptions: {
-      external: id => {
+      external: (id) => {
         if (NODE_BUILTINS.has(id) || id.startsWith("node:")) return true;
         if (id.startsWith(".") || id.startsWith("/")) return false;
         return true;
