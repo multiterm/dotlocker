@@ -8,6 +8,7 @@ import { ReposRoute } from "./routes/repos";
 import { TokensRoute, UsersRoute } from "./routes/admin";
 import { LogsRoute } from "./routes/logs";
 import { SettingsLayoutRoute } from "./routes/settings-layout";
+import { AdminLayoutRoute } from "./routes/admin-layout";
 import { SettingsRoute } from "./routes/settings";
 import { WebhooksRoute } from "./routes/webhooks";
 import { IntegrationsRoute } from "./routes/integrations";
@@ -20,14 +21,8 @@ const appTree = AppRoute.addChildren([
   RuntimeReleasesRoute,
   StorageRoute,
   ReposRoute,
-  SettingsLayoutRoute.addChildren([
-    SettingsRoute,
-    UsersRoute,
-    TokensRoute,
-    LogsRoute,
-    WebhooksRoute,
-    IntegrationsRoute,
-  ]),
+  SettingsLayoutRoute.addChildren([SettingsRoute, TokensRoute, WebhooksRoute, IntegrationsRoute]),
+  AdminLayoutRoute.addChildren([UsersRoute, LogsRoute]),
 ]);
 const routeTree = RootRoute.addChildren([LoginRoute, appTree]);
 

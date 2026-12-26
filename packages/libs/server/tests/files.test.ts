@@ -55,6 +55,8 @@ describe("FileStore", () => {
 
   it("enforces max bytes", () => {
     const small = new FileStore({ root, maxBytes: 4 });
-    expect(() => small.write("acme/portal/preview/a.bin", Buffer.alloc(8))).toThrow(PayloadTooLargeError);
+    expect(() => small.write("acme/portal/preview/a.bin", Buffer.alloc(8))).toThrow(
+      PayloadTooLargeError,
+    );
   });
 });

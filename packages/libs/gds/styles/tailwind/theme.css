@@ -1,8 +1,8 @@
-@import 'tailwindcss';
+@import "tailwindcss";
 
-@import './Light.css';
-@import './Dark.css';
-@import './Globals.css';
+@import "./Light.css";
+@import "./Dark.css";
+@import "./Globals.css";
 
 @theme inline {
   --font-family-display: var(--pltgds-typography-font-family-display);
@@ -100,7 +100,8 @@
     --pl-line-strong: var(--pltgds-color-border2);
     --pl-text: var(--pltgds-color-text1);
     --pl-muted: var(--pltgds-color-text2);
-    --pl-subtle: var(--pltgds-color-text3);
+    /* Small labels need text contrast on surfaces, not just on the page base. */
+    --pl-subtle: color-mix(in srgb, var(--pltgds-color-text2) 80%, var(--pltgds-color-text3));
     --pl-primary: var(--pltgds-color-brand1);
     --pl-primary-2: var(--pltgds-color-brand2);
     --pl-primary-3: var(--pltgds-color-brand3);

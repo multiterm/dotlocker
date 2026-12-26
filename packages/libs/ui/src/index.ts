@@ -1,6 +1,16 @@
 export { Badge, type BadgeProps } from "./primitives/Badge";
 export { Button, type ButtonProps } from "./primitives/Button";
-export { Card, CardContent, CardDescription, CardHeader, CardTitle, type CardProps } from "./primitives/Card";
+export {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  type CardProps,
+} from "./primitives/Card";
+export { Dialog, type DialogProps } from "./primitives/Dialog";
+export { Switch, type SwitchProps } from "./primitives/Switch";
+export { Table, type TableProps } from "./primitives/Table";
 export { Input, type InputProps } from "./primitives/Input";
 export { Label, type LabelProps } from "./primitives/Label";
 export { Text, type TextProps } from "./primitives/Text";

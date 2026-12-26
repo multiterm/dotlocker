@@ -9,7 +9,8 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const variants = {
   default: "bg-primary text-primary-foreground hover:brightness-110",
   secondary: "border border-border bg-secondary text-secondary-foreground hover:bg-muted",
-  destructive: "border border-destructive/60 bg-destructive/20 text-destructive-foreground hover:bg-destructive/30",
+  destructive:
+    "border border-destructive/60 bg-destructive/20 text-destructive-foreground hover:bg-destructive/30",
   ghost: "bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
 } as const;
 

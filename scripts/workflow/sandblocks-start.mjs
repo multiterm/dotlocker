@@ -1,67 +1,56 @@
 #!/usr/bin/env node
-import { mkdir, stat } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { createWriteStream } from "node:fs";
-import { join, resolve } from "node:path";
+import { access, constants, mkdir } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const configuredDataDir = resolve(
-  process.env.DOTLOCKER_DATA_DIR ?? process.env.PLUTO_DATA_DIR ?? "/data",
-);
-const archiveUrl = (
-  process.env.DOTLOCKER_BOOTSTRAP_ARCHIVE_URL ?? process.env.PLUTO_BOOTSTRAP_ARCHIVE_URL
-)?.trim();
-
-const dataDir = await writableDataDirectory(configuredDataDir);
-process.env.DOTLOCKER_DATA_DIR = dataDir;
-if (archiveUrl && !(await exists(join(dataDir, "pluto.db")))) {
-  const archive = join(dataDir, `.dotlocker-bootstrap-${process.pid}.tgz`);
-  const response = await fetch(archiveUrl, { signal: AbortSignal.timeout(120_000) });
-  if (!response.ok || !response.body)
-    throw new Error(`dot.locker bootstrap download failed (${response.status})`);
-  await pipeline(Readable.fromWeb(response.body), createWriteStream(archive, { mode: 0o600 }));
-  await command("tar", ["-xzf", archive, "-C", dataDir]);
-  await command("rm", ["-f", archive]);
-  process.stdout.write("Initialized dot.locker preview data from managed bootstrap archive\n");
-}
-
-const cli = resolve("dist/cli.js");
-const child = spawn(process.execPath, [cli, "serve"], { stdio: "inherit", env: process.env });
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
-child.on("exit", (code, signal) => (process.exitCode = signal ? 1 : (code ?? 1)));
-
-async function exists(path) {
-  try {
-    await stat(path);
-    return true;
-  } catch (error) {
-    if (error?.code === "ENOENT") return false;
-    throw error;
+// Development has a separate isolated entry point. Managed startup must never
+// select SQLite/filesystem fallback or unpack an archive into a running service.
+export function managedDataDirectory(env) {
+  if (env.DOTLOCKER_BOOTSTRAP_ARCHIVE_URL || env.PLUTO_BOOTSTRAP_ARCHIVE_URL)
+    throw new Error("Archive import requires a separate reviewed migration");
+  for (const key of [
+    "DOTLOCKER_DATA_DIR",
+    "DOTLOCKER_DATABASE_URL",
+    "DOTLOCKER_S3_ENDPOINT",
+    "DOTLOCKER_S3_BUCKET",
+    "DOTLOCKER_S3_ACCESS_KEY",
+    "DOTLOCKER_S3_SECRET_KEY",
+  ]) {
+    if (!env[key]?.trim()) throw new Error(`Missing managed storage binding: ${key}`);
   }
+  if (!isAbsolute(env.DOTLOCKER_DATA_DIR)) throw new Error("Expected absolute data directory");
+  const database = URL.parse(env.DOTLOCKER_DATABASE_URL);
+  if (!database?.hostname || !["postgres:", "postgresql:"].includes(database.protocol))
+    throw new Error("Invalid managed database binding");
+  const endpoint = URL.parse(env.DOTLOCKER_S3_ENDPOINT);
+  if (
+    !endpoint ||
+    !["http:", "https:"].includes(endpoint.protocol) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  )
+    throw new Error("Invalid managed object storage binding");
+  if (env.DOTLOCKER_TENANCY_MODE !== undefined && env.DOTLOCKER_TENANCY_MODE !== "enforce")
+    throw new Error("Managed service requires app-scoped authorization");
+  return resolve(env.DOTLOCKER_DATA_DIR);
 }
 
-async function writableDataDirectory(configured) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    await mkdir(configured, { recursive: true });
-    return configured;
-  } catch (error) {
-    if (!["EACCES", "EPERM", "ENOENT", "EROFS"].includes(error?.code)) throw error;
-    const fallback = "/tmp/dotlocker-data";
-    await mkdir(fallback, { recursive: true });
+    const data = managedDataDirectory(process.env);
+    // Missing private bindings must deny access, never enable standalone keys.
+    process.env.DOTLOCKER_TENANCY_MODE = "enforce";
+    await mkdir(data, { recursive: true, mode: 0o700 });
+    await access(data, constants.R_OK | constants.W_OK | constants.X_OK);
+    const cli = resolve(import.meta.dirname, "../../packages/libs/cli/dist/cli.js");
+    process.argv = [process.execPath, cli, "serve"];
+    await import(pathToFileURL(cli).href);
+  } catch {
     process.stderr.write(
-      `dot.locker data directory ${configured} is unavailable; using ${fallback}\n`,
+      "Dotlocker startup failed; check managed storage, schema and service build.\n",
     );
-    return fallback;
+    process.exitCode = 1;
   }
-}
-
-function command(program, args) {
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(program, args, { stdio: "inherit" });
-    child.on("error", reject);
-    child.on("exit", (code) =>
-      code === 0 ? resolvePromise() : reject(new Error(`${program} exited ${code}`)),
-    );
-  });
 }

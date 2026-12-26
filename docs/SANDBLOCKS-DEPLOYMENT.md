@@ -1,94 +1,50 @@
-# Sandblocks deployment
+# Sandblocks deployment and consumer contract
 
-The root [`sandblocks.yml`](../sandblocks.yml) deploys dot.locker as one isolated service, exposes `/v1/health`, and runs a post-deployment HTTP acceptance check. It follows the same version-2 manifest and managed-environment model used by Honeycluster Portal.
+This is a preflight and handoff guide, **not authorization to deploy**. Distinguish a service consuming an encrypted snapshot from the Dotlocker authority itself. Dotlocker must never have to pull configuration from itself to start. No source sync, build, successful HTTP response or local fixture proves an external candidate is ready.
 
-## Local client configuration
+## A consuming service
 
-Sandblocks credentials and environment source files are local-only. Create them from the committed templates:
+1. Review the workspace root and trusted config before injecting credentials. `dotlocker init --profile sandblocks --dry-run` previews the repository config and runtime contract; supply `--server`, `--org` and `--repo` for a new consumer. Review the generated `config/dotlocker.config.ts` and `config/dotlocker-runtime.json`. Config discovery stops at the repository/workspace boundary. A missing explicit `--config` fails. Commit names and mapping, never values or credentials.
+2. Choose **one** mapping, e.g. `development → dev`, `preview → preview`, `production → prod`, or use the repository's long names. `SANDBLOCKS_RUNTIME`, `SANDBLOCKS_ENVIRONMENT` and runtime-environment selectors map to the repository name. Explicit `--runtime`, `DOTLOCKER_RUNTIME`, `ENVX_ENV` and `ENVX_RUNTIME` must agree with it. Do not use `NODE_ENV=production` to infer deployment. Configure the same namespace in the authority's managed runtime list.
+3. **Prepare**, outside build caches, with an operator-reviewed full version. Bind only a dedicated, read-only retrieval credential. Use `dotlocker pull --config config/dotlocker.config.ts --version "$REVIEWED_VERSION"` from the workspace root. Authorize the exact subtree and both metadata and ciphertext reads. Do not use an unpinned head, all-runtime sync or a mutable path projection. Serialize preparation per target. The old Sandblocks 0.8.0 `sandblocks-runtime prepare` fixture **removes the target before delegation**. It is tested only with a disposable target and is not safe to run against the active directory. A compatible, separately qualified consumer integration is required.
+4. **Start** without the retrieval token. Resolve from the same workspace and call `preparedRuntime(config, reviewedVersion)` to verify the private directory, matching receipt, digest and names. Use its `envx` options with a separate private key source. Load only `.locker/<runtime>/.env`, disable cascading, expansion, discovery and overrides. Preserve platform bindings and reject unreviewed collisions. Check required names and actual decryption; an undecrypted envelope is not a valid value. Validate application-specific values without logging them. Check the receipt again before listening. A receipt/file mismatch requires another pinned preparation, not a fallback. Keep runtime directories, keys, `.sandblocks/`, `.worktrees/` and receipts out of builds, uploads and shared caches.
+5. Run the validated application through the repository's Rune start command, with caching disabled for runtime material. Record a redacted observation only after successful loading. The synthetic [consumer](../tests/fixtures/consumer-start.mjs) and [packed test](../tests/packed-consumer.test.mjs) exercise explicit directory loading with EnvX `0.4.1-b.15` and `0.4.1-b.16` and Rune `0.4.1-b.17`. This qualifies that narrow local fixture, not automatic selection, platform compatibility or a production consumer.
 
-```sh
-mkdir -p .sandblocks/environments
-cp examples/sandblocks/config.env.example .sandblocks/config.env
-cp examples/sandblocks/environments/preview.env.example .sandblocks/environments/preview.env
-cp examples/sandblocks/environments/production.env.example .sandblocks/environments/production.env
-chmod 600 .sandblocks/config.env .sandblocks/environments/*.env
-```
+### Evidence, not a configured hash
 
-The entire `.sandblocks/` directory is gitignored. Do not move real values into `sandblocks.yml`, `.env.example`, Docker build arguments, or committed scripts.
+Preserve the approved `org`, `repo`, `runtime`, full `version`, immutable `.env` `sha256`, source `revision` (40 or 64 lowercase hex), immutable `candidate` identifier and `preparedAt` (Unix ms). The running process reports those fields with `loadedAt` and a fresh `observedAt`. Authenticate preparation and running sources independently; never accept a caller's untrusted receipt, an echo of settings or an arbitrary URL. Do not invent a heartbeat at query time. Compare with authorized immutable history, not just the latest head.
 
-Load the local client credentials before running the CLI:
+`GET /v1/runtimes/<org>/<repo>/<runtime>/versions` can include sanitized evidence through a trusted [reader](../packages/libs/server/src/release-policy.ts). Missing evidence, timeout, invalid scope, future times or an unrecognized file is unknown; observations older than five minutes are stale. A fresh candidate mismatch is drift. A later published head does not itself change the intended candidate. `dotlocker drift` and the dashboard use these distinctions. There is no automatic promotion or rollback.
 
-```sh
-set -a
-. .sandblocks/config.env
-set +a
-```
+#### Optional signed file reader
 
-## Upload managed environments
+`serve` has no reader by default. The [verification adapter](../packages/libs/server/src/signed-evidence.ts) accepts `DOTLOCKER_RELEASE_EVIDENCE`: a JSON array of `{org, repo, runtime, file, preparationKey, runningKey}`. Use unique exact namespaces, canonical absolute file paths and the unpadded base64url `x` values of independently approved Ed25519 public JWKs. The two roles must never share keys, even across namespaces. A malformed binding fails startup. The server needs neither signing keys nor EnvX keys. This is not a snapshot signature or a publication approval.
 
-The manifest intentionally contains no secret names, values, provider references, or env-file paths. Sandblocks resolves one opaque managed environment by project and environment identity.
+- On a private, trusted, local read-only mount, an external collector atomically replaces a regular, single-link file (mode 0600 or 0400, at most 16 KiB). Protect parent directories against substitution; no caller-supplied paths, URLs or symlink mounts. The reader uses nonblocking, no-follow opens and does not reuse earlier results on failure.
+- The file is a JSON object with optional `prepared` and `running` entries. Each has only `payload` (unpadded base64url of the exact UTF-8 JSON record above, encoded length ≤4096) and `signature` (unpadded base64url). Sign the UTF-8 bytes of `dotlocker-release-v1:<role>:<payload>` using the independent source for that role, exactly `prepared` or `running`. See the [synthetic signer fixture](../tests/fixtures/signed-evidence.mjs). Verification is independent; an invalid observation cannot establish a match.
+- A signature authenticates the observer's assertion, not its measurement or its recency. The external collector must verify the actual candidate and prevent replay or rollback of the selected records, including during the five-minute freshness window. No production collector, process attestation, key provisioning or managed mount is supplied by this repository.
 
-Upload the complete contents of:
+## The Dotlocker service
 
-- `.sandblocks/environments/preview.env` to the `dotlocker / preview` managed environment.
-- `.sandblocks/environments/production.env` to the `dotlocker / production` managed environment.
+The [manifest](../sandblocks.yml) declares one API service. Setup invokes a restricted [wrapper](../scripts/workflow/quality-step.mjs) for `corepack pnpm install --frozen-lockfile`. All pipelines require `quality-static → build → validate-runtime`. The wrapper passes a small child environment, not service credentials. Keep the build identity, HOME, PATH and workspace clean; the wrapper cannot sanitize configuration files on disk or undo a preload in its own parent. Preserve the lockfile, reviewed release-age exceptions and named output directories. No worker or migration runs as part of startup.
 
-Use the Sandblocks dashboard/API environment editor for the configured project. Values are write-only managed deployment data and are injected into setup, build, service, and check phases without entering source bundles or image layers.
+The workspace image targets Node 22. For `quality-static`, the [local validator adapter](../quality/sandblocks-validation.mjs) checks the exact Sandblocks CLI 0.8.0 bundle digest, adapts its Bun `import.meta.require` binding to Node `createRequire` in an isolated temporary directory and invokes the exported `validate` command. This gate does not require Bun or read `.sandblocks/`. The unmodified CLI launcher is separate. Requalify the validator before accepting any bundle change. The build owner must verify the actual worker's Node, Corepack, pnpm, native SQLite and validator availability. Do not skip static validation or switch application runtimes to make the gate green. See [local verification](workspace-lifecycle.md).
 
-At minimum, Dotlocker needs `NODE_ENV`, `HOST`, `PORT`, `DOTLOCKER_DATA_DIR`, and a durable `DOTLOCKER_DATABASE_URL`. Set `DOTLOCKER_RELEASE_SNAPSHOT` to the full immutable runtime hash approved for the application candidate; `/v1/health` exposes that non-secret linkage for candidate verification and rollback records. Add authentication, Keyname, webhook, and integration variables required by your installation to the local file before upload.
+- [Isolated development](#development-workspace-recovery) uses `development-start.mjs`, removes remote storage and archive bindings, and selects workspace-local `.sandblocks/development-data`. It still enforces scoped authorization. This store is not a preview backup. Check the independent watcher, effective post-commit hooks and upload exclusions before modifying source. Never inspect or overwrite ignored deployment secrets as a routine check.
+- Managed preview and production use `sandblocks-start.mjs`. Bind the correct `HOST`, `PORT`, `NODE_ENV`, absolute writable `DOTLOCKER_DATA_DIR`, dedicated `DOTLOCKER_DATABASE_URL`, `DOTLOCKER_S3_ENDPOINT`, `DOTLOCKER_S3_BUCKET`, `DOTLOCKER_S3_ACCESS_KEY` and `DOTLOCKER_S3_SECRET_KEY` privately. PostgreSQL and S3-compatible storage are external, with separate databases, identities and buckets per environment. Protect transport. Missing bindings, incompatible schema or legacy bootstrap archives are not an invitation to initialize local storage.
+- Provision the scoped application, service verifier, reviewed namespace mappings and runtime policies separately as described in [operations](OPERATIONS.md). Do not reuse another application's resources or credentials. Real Tenancy is always `https://tenancy.keyname.dev`. Missing production API support blocks release, including development integration. Check [database compatibility and recovery](../packages/libs/server/src/db/README.md) before rollout. Delivery requires a separately authorized worker and private destination policy.
 
-## Durable services
+### Development workspace recovery
 
-Sandblocks environments use externally managed PostgreSQL and Garage services rather than creating durable databases inside replaceable application sandboxes. The local development stack is defined in [`docker/docker-compose.yml`](../docker/docker-compose.yml); production infrastructure credentials and lifecycle remain operator-managed outside this repository.
+The `dotlocker` service serves the API and bundled dashboard. Building the site does not deploy a separate site route. MCP remains a client-launched stdio tool. Confirm the registered apps against the manifest before dispatch.
 
-Dotlocker uses PostgreSQL 16 rather than creating a database inside a Sandblocks sandbox:
+1. Check `sandblocks sandbox status . --environment development` privately. Match the project, sandbox, workspace, worker, deployment, source revision and lease against controller records. Check the sync supervisor and outstanding operations before changing anything. Never publish state files, lease tokens or raw controller output.
+2. Reconcile failed builds and workspace operations first. An available sandbox record does not prove its workspace still exists. If the workspace was destroyed, stop: renewing a lease cannot restore SQLite or files. Preserve the old receipts. Have the owner identify a consistent backup and verify the restore in isolation, or explicitly approve fresh isolated development data. Never attach preview or production storage.
+3. For retained data, require a reviewed schema check, backup and rollback plan before any upgrade. Use the [database contract](../packages/libs/server/src/db/README.md); startup does not upgrade an existing store. A new empty store is initialization, not a migration. Verify the actual data and service bindings after restart and run the routed checks below before considering any other environment.
 
-- Tailnet endpoint: `100.114.99.85:54329`.
-- Physical cluster data: `/vol/nvme/docker/pluto/postgres`.
-- Preview database/login: `pluto_preview`.
-- Production database/login: `pluto_prod`.
-- Root-only credential source on the runtime host: `/vol/nvme/docker/pluto/runtime-databases.env`.
+## Independent checks and holds
 
-PostgreSQL owns the physical directory and stores databases in internal OID paths, so preview and production are isolated as separate databases and roles—not manually managed subfolders. Do not rename or edit anything below the PostgreSQL data directory.
-
-The local ignored files `.sandblocks/environments/preview.env` and `.sandblocks/environments/production.env` contain the corresponding connection URLs and are the source files to upload to Sandblocks.
-
-The preview was initialized from a transactionally consistent online backup of the legacy SQLite database and its encrypted `data/files` objects. `scripts/workflow/sandblocks-start.mjs` supports this one-time initialization through the write-only `DOTLOCKER_BOOTSTRAP_ARCHIVE_URL` managed environment value when its local data directory is empty. Remove that managed value and stop the temporary archive server immediately after a successful deployment. Preserve the original `/vol/nvme/docker/pluto/data/pluto.db*` files until migration verification is complete.
-
-## Register and deploy
-
-```sh
-pnpm exec rune sandblocks-validate
-pnpm exec rune sandblocks-doctor
-pnpm exec rune sandblocks-register
-pnpm exec rune sandblocks-preview
-pnpm exec rune sandblocks-status
-```
-
-For production, deployment and promotion are separate operations. A successful deployment remains available only at its immutable candidate URL until a releaser explicitly promotes it. Promotion atomically points both `dotlocker.dev` and `dotlocker.sh` at that revision:
-
-```sh
-pnpm exec rune sandblocks-production
-SANDBLOCKS_ENVIRONMENT=production pnpm exec rune sandblocks-status
-sandblocks sandbox promote --project "$SANDBLOCKS_PROJECT_ID" --sandbox <sandbox-id>
-```
-
-Use the immutable candidate URL from `status` for final browser and health verification before promotion. Confirm its `/v1/health` `releaseSnapshot` exactly matches the reviewed Runtime releases hash before promoting. Preview deployments have no stable alias; neither production domain moves merely because checks pass.
-
-Redeploy or destroy the selected environment with:
-
-```sh
-SANDBLOCKS_ENVIRONMENT=preview pnpm exec rune sandblocks-redeploy
-SANDBLOCKS_ENVIRONMENT=preview pnpm exec rune sandblocks-destroy
-```
-
-## Persistence
-
-Sandblocks service filesystems are replaceable. Dotlocker deployments therefore use two externally managed durable services:
-
-- PostgreSQL through `DOTLOCKER_DATABASE_URL` for users, grants, file metadata, runtime versions, and heads.
-- Garage through the `DOTLOCKER_S3_*` managed variables for encrypted file bodies and content-addressed objects.
-
-Preview and production use separate databases, Garage buckets, and scoped Garage access keys. The Garage S3 endpoint is `http://100.114.99.85:3900` over Tailscale; credentials are write-only Sandblocks managed values and must never be committed. Filesystem storage remains the local-development fallback when `DOTLOCKER_S3_ENDPOINT` is absent.
-
-The one-time migration utility is `scripts/workflow/migrate-object-storage.mjs`. It uploads the existing encrypted object tree without decrypting it and imports SQLite file/version metadata into PostgreSQL. Keep the source backup until object counts, hashes, authenticated listing, and download tests pass.
+1. **Local:** fresh isolated gates, manifest validation and synthetic startup. The service health endpoint reports process liveness. `/v1/ready` separately checks selected metadata/object readiness and fails with redacted 503. Neither proves write or identity access. The project health check is not an authenticated release gate.
+2. **Owner prerequisite:** production protocol and credentials, namespace and legacy ownership review, incompatible authority runtime inventory/retirement plan, verified backups, migration and rollback rehearsal, and consumer compatibility. No legacy importer is a complete v6 migration. Never copy grants or rotate credentials to pass a check.
+3. **Separately authorized development candidate:** record revision, manifest, candidate identity and effective bindings after restart or recreation. Exercise routed, authenticated positive and negative flows using approved isolated namespaces, not live configuration as test data. Verify current process observations where relevant. Recheck source and binding changes independently. Preserve deployment records, not secrets.
+4. **Separate preview decision:** compare the exact tested revision, data boundaries and recovery plan. Stop if anything differs or is unknown. Neither the manifest nor this document confers release authority. Production, stable routing, irreversible cleanup and migration require their own review.

@@ -6,22 +6,28 @@ import type { Access, TokenScope } from "@dotlocker/shared";
 import { validateScopes } from "@dotlocker/shared";
 import {
   ConflictError,
+  ForbiddenError,
   InvalidPathError,
   NotFoundError,
   UnauthorizedError,
 } from "@dotlocker/shared";
 import { isValidOrgName, isValidSegment, normalizePath } from "@dotlocker/shared";
 import type { DB } from "./db.js";
+import { authorityId } from "./authority.js";
 import type { UserRecord } from "./users.js";
 import {
   assertUserPassword,
   createUser,
-  getUser,
   isTotpEnabled,
+  verifyTotp,
   verifyTotpForUser,
+  verifyUserEmail,
 } from "./users.js";
+import { maybeGetService, rowToService, type ServiceRecord } from "./services.js";
 import type { GrantAccess, GrantRecord } from "./grants.js";
 import {
+  accessAllows,
+  assertAccess,
   authorizeGrant,
   grantOrgAdmin,
   grantRepo,
@@ -38,6 +44,7 @@ import {
   listTokens,
   mintToken,
   revokeToken,
+  updateTokenScopes,
   verifyToken,
   type MintTokenInput,
   type MintTokenResult,
@@ -60,8 +67,13 @@ export interface AuthStore {
   assertPassword(email: string, password: string): Promise<UserRecord>;
   isTotpEnabled(email: string): Promise<boolean>;
   verifyTotp(email: string, code: string): Promise<boolean>;
+  verifyUserEmail(email: string): Promise<UserRecord>;
+  service(org: string, name: string): Promise<ServiceRecord | null>;
   createUser(input: { email: string; password: string; verified?: boolean }): Promise<UserRecord>;
   isEmpty(): Promise<boolean>;
+  /** Read-only; no email adoption, bootstrap, or implicit verification. */
+  boundKeynameUser(subject: string): Promise<UserRecord | null>;
+  /** @deprecated Compatibility lookup only. Never binds identities or changes verification. */
   resolveKeynameIdentity(input: {
     subject: string;
     email: string;
@@ -99,8 +111,23 @@ export interface AuthStore {
   mintToken(input: MintTokenInput): Promise<MintTokenResult>;
   verifyToken(plaintext: string): Promise<TokenRecord>;
   listTokens(org: string): Promise<readonly TokenRecord[]>;
+  updateTokenScopes(id: string, org: string, scopes: readonly TokenScope[]): Promise<TokenRecord>;
   switchTokenOrg(id: string, org: string): Promise<void>;
   revokeToken(id: string): Promise<void>;
+}
+
+export function createSqliteOrganization(db: DB, name: string, ownerEmail: string) {
+  db.transaction(() => {
+    createOrg(db, name);
+    grantOrgAdmin(db, ownerEmail, name);
+  }).immediate();
+}
+
+export function switchSqliteTokenOrg(db: DB, id: string, org: string) {
+  const result = db
+    .prepare("UPDATE tokens SET org = ?, scopes = ? WHERE id = ? AND revoked_at IS NULL")
+    .run(org, JSON.stringify([{ path: `${org}/_session`, access: "read" }]), id);
+  if (result.changes !== 1) throw new NotFoundError(`token '${id}' not found or already revoked`);
 }
 
 export function sqliteAuthStore(db: DB): AuthStore {
@@ -109,25 +136,32 @@ export function sqliteAuthStore(db: DB): AuthStore {
     assertPassword: async (e, p) => assertUserPassword(db, e, p),
     isTotpEnabled: async (e) => isTotpEnabled(db, e),
     verifyTotp: async (e, c) => verifyTotpForUser(db, e, c),
+    verifyUserEmail: async (e) => verifyUserEmail(db, e),
+    service: async (org, name) => maybeGetService(db, org, name),
     createUser: async (input) => createUser(db, input),
     isEmpty: async () => {
       const users = db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
       const orgs = db.prepare("SELECT COUNT(*) AS count FROM orgs").get() as { count: number };
       return users.count === 0 && orgs.count === 0;
     },
-    resolveKeynameIdentity: async (input) => resolveSqliteKeynameIdentity(db, input),
+    boundKeynameUser: async (subject) => {
+      const row = db
+        .prepare(
+          "SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject = ? AND verified_at IS NOT NULL",
+        )
+        .get(subject);
+      return row ? userRow(row) : null;
+    },
+    resolveKeynameIdentity(input) {
+      return resolveBoundIdentity(this, input);
+    },
     keynameIdentity: async (email) => {
       const row = db.prepare("SELECT keyname_subject FROM users WHERE email = ?").get(email) as
         | { keyname_subject: string | null }
         | undefined;
       return row?.keyname_subject ?? null;
     },
-    createOrganization: async (name, ownerEmail) => {
-      db.transaction(() => {
-        createOrg(db, name);
-        grantOrgAdmin(db, ownerEmail, name);
-      })();
-    },
+    createOrganization: async (name, ownerEmail) => createSqliteOrganization(db, name, ownerEmail),
     hasAnyGrant: async (e, o) => hasAnyGrant(db, e, o),
     accessibleOrgs: async (e) => accessibleOrgsSqlite(db, e),
     listUserGrants: async (e, o) => listUserGrants(db, e, o),
@@ -142,23 +176,19 @@ export function sqliteAuthStore(db: DB): AuthStore {
     mintToken: async (input) => mintToken(db, input),
     verifyToken: async (plaintext) => verifyToken(db, plaintext),
     listTokens: async (org) => listTokens(db, org),
-    switchTokenOrg: async (id, org) => {
-      const result = db
-        .prepare("UPDATE tokens SET org = ?, scopes = ? WHERE id = ? AND revoked_at IS NULL")
-        .run(org, JSON.stringify([{ path: `${org}/_session`, access: "read" }]), id);
-      if (result.changes !== 1) throw new NotFoundError(`token '${id}' not found or already revoked`);
-    },
+    updateTokenScopes: async (id, org, scopes) => updateTokenScopes(db, id, org, scopes),
+    switchTokenOrg: async (id, org) => switchSqliteTokenOrg(db, id, org),
     revokeToken: async (id) => revokeToken(db, id),
   };
 }
 
-export function postgresAuthStore(sql: postgres.Sql): AuthStore {
+export function postgresAuthStore(sql: postgres.Sql | postgres.TransactionSql): AuthStore {
   return new PgAuthStore(sql);
 }
 
 class PgAuthStore implements AuthStore {
   readonly kind = "postgres" as const;
-  constructor(private readonly sql: postgres.Sql) {}
+  constructor(private readonly sql: postgres.Sql | postgres.TransactionSql) {}
 
   async assertPassword(emailInput: string, password: string): Promise<UserRecord> {
     const email = emailInput.toLowerCase();
@@ -176,8 +206,22 @@ class PgAuthStore implements AuthStore {
       .sql`SELECT totp_enabled_at FROM users WHERE email=${email.toLowerCase()}`;
     return Boolean(r?.totp_enabled_at);
   }
-  async verifyTotp(): Promise<boolean> {
-    return false; /* TODO: share TOTP verifier with users.ts for Postgres */
+  async verifyTotp(email: string, code: string): Promise<boolean> {
+    const [row] = await this.sql`SELECT totp_secret FROM users WHERE email=${email.toLowerCase()}`;
+    return verifyTotp(row?.totp_secret, code);
+  }
+  async verifyUserEmail(email: string): Promise<UserRecord> {
+    const [row] = await this
+      .sql`UPDATE users SET verified_at=${Date.now()} WHERE email=${email.toLowerCase()}
+      RETURNING email,verified_at,created_at,totp_enabled_at`;
+    if (!row) throw new NotFoundError("user not found");
+    return userRow(row);
+  }
+  async service(org: string, name: string): Promise<ServiceRecord | null> {
+    const [row] = await this.sql<Parameters<typeof rowToService>[0][]>`
+      SELECT org,name,owner_email,allowed_sources,created_at,updated_at FROM services
+      WHERE org=${org} AND name=${name}`;
+    return row ? rowToService(row) : null;
   }
   async createUser(input: {
     email: string;
@@ -196,8 +240,10 @@ class PgAuthStore implements AuthStore {
     try {
       await this
         .sql`INSERT INTO users (email,password_hash,password_salt,verified_at,created_at) VALUES (${email},${passwordHash},${salt},${verifiedAt},${now})`;
-    } catch {
-      throw new ConflictError(`user '${email}' already exists`);
+    } catch (error) {
+      if (error instanceof postgres.PostgresError && error.code === "23505")
+        throw new ConflictError(`user '${email}' already exists`);
+      throw error;
     }
     return { email, verifiedAt, createdAt: now, totpEnabledAt: null };
   }
@@ -207,39 +253,13 @@ class PgAuthStore implements AuthStore {
       (SELECT COUNT(*)::int FROM orgs) AS orgs`;
     return Number(row?.users ?? 0) === 0 && Number(row?.orgs ?? 0) === 0;
   }
-  async resolveKeynameIdentity(input: {
-    subject: string;
-    email: string;
-    emailVerified: boolean;
-  }): Promise<UserRecord> {
-    if (!input.emailVerified) throw new UnauthorizedError("PLUTO_EMAIL_UNVERIFIED", "Keyname email is not verified");
-    const email = input.email.trim().toLowerCase();
-    const [bySubject] = await this.sql`SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject=${input.subject}`;
-    if (bySubject) return userRow(bySubject);
-    // Early Pluto versions stored the verified Keyname email in this column
-    // instead of the immutable subject. Upgrade that unambiguous legacy link.
-    const [byLegacyEmail] = await this.sql`SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE LOWER(keyname_subject)=${email} AND keyname_subject LIKE '%@%'`;
-    if (byLegacyEmail) {
-      const verifiedAt = byLegacyEmail.verified_at ?? Date.now();
-      const [claimed] = await this.sql`UPDATE users SET keyname_subject=${input.subject}, verified_at=${verifiedAt} WHERE email=${byLegacyEmail.email} AND LOWER(keyname_subject)=${email} RETURNING email,verified_at,created_at,totp_enabled_at`;
-      if (claimed) return userRow(claimed);
-    }
-    const [byEmail] = await this.sql`SELECT email,verified_at,created_at,totp_enabled_at,keyname_subject FROM users WHERE email=${email}`;
-    if (!byEmail) {
-      if ((process.env.DOTLOCKER_KEYNAME_CLAIM_SINGLE_LEGACY_USER ?? process.env.PLUTO_KEYNAME_CLAIM_SINGLE_LEGACY_USER) === "true") {
-        const candidates = await this.sql`SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject IS NULL ORDER BY created_at LIMIT 2`;
-        if (candidates.length === 1) {
-          const [claimed] = await this.sql`UPDATE users SET keyname_subject=${input.subject}, verified_at=COALESCE(verified_at,${Date.now()}) WHERE email=${candidates[0].email} AND keyname_subject IS NULL RETURNING email,verified_at,created_at,totp_enabled_at`;
-          if (claimed) return userRow(claimed);
-        }
-      }
-      throw new NotFoundError(`No Pluto account is provisioned for '${email}'`);
-    }
-    if (byEmail.keyname_subject && byEmail.keyname_subject !== input.subject)
-      throw new ConflictError("Pluto account is already linked to another Keyname identity");
-    const verifiedAt = byEmail.verified_at ?? Date.now();
-    await this.sql`UPDATE users SET keyname_subject=${input.subject}, verified_at=${verifiedAt} WHERE email=${email}`;
-    return userRow({ ...byEmail, verified_at: verifiedAt });
+  async boundKeynameUser(subject: string): Promise<UserRecord | null> {
+    const [row] = await this
+      .sql`SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject=${subject} AND verified_at IS NOT NULL`;
+    return row ? userRow(row) : null;
+  }
+  resolveKeynameIdentity(input: Parameters<AuthStore["resolveKeynameIdentity"]>[0]) {
+    return resolveBoundIdentity(this, input);
   }
   async keynameIdentity(email: string): Promise<string | null> {
     const [row] = await this.sql`SELECT keyname_subject FROM users WHERE email=${email}`;
@@ -247,13 +267,17 @@ class PgAuthStore implements AuthStore {
   }
   async createOrganization(name: string, ownerEmail: string): Promise<void> {
     if (!isValidOrgName(name)) throw new InvalidPathError("invalid org name", name);
+    const create = async (tx: postgres.TransactionSql) => {
+      await tx`INSERT INTO orgs (name,created_at) VALUES (${name},${Date.now()})`;
+      await tx`INSERT INTO org_memberships (email,org,role,created_at) VALUES (${ownerEmail},${name},'org_admin',${Date.now()})`;
+    };
     try {
-      await this.sql.begin(async (tx) => {
-        await tx`INSERT INTO orgs (name,created_at) VALUES (${name},${Date.now()})`;
-        await tx`INSERT INTO org_memberships (email,org,role,created_at) VALUES (${ownerEmail},${name},'org_admin',${Date.now()})`;
-      });
-    } catch {
-      throw new ConflictError(`org '${name}' already exists`);
+      if ("begin" in this.sql) await this.sql.begin(create);
+      else await create(this.sql);
+    } catch (error) {
+      if (error instanceof postgres.PostgresError && error.code === "23505")
+        throw new ConflictError(`org '${name}' already exists`);
+      throw error;
     }
   }
   async hasAnyGrant(email: string, org: string): Promise<boolean> {
@@ -284,8 +308,7 @@ class PgAuthStore implements AuthStore {
     return Boolean(r);
   }
   async requireOrgAdmin(email: string | null | undefined, org: string): Promise<void> {
-    if (!(await this.isOrgAdmin(email, org)))
-      throw new UnauthorizedError("PLUTO_FORBIDDEN", "org admin required");
+    if (!(await this.isOrgAdmin(email, org))) throw new ForbiddenError("org admin required");
   }
   async authorizeGrant(
     email: string | null | undefined,
@@ -321,6 +344,7 @@ class PgAuthStore implements AuthStore {
     const email = input.email.toLowerCase();
     await this.assertUserOrg(email, input.org);
     assertName(input.repo);
+    assertAccess(input.access);
     const now = Date.now();
     await this
       .sql`INSERT INTO repo_grants (email,org,repo,access,created_at) VALUES (${email},${input.org},${input.repo},${input.access},${now}) ON CONFLICT (email,org,repo) DO UPDATE SET access=${input.access}`;
@@ -345,6 +369,7 @@ class PgAuthStore implements AuthStore {
     await this.assertUserOrg(email, input.org);
     assertName(input.repo);
     assertName(input.runtime);
+    assertAccess(input.access);
     const now = Date.now();
     await this
       .sql`INSERT INTO runtime_grants (email,org,repo,runtime,access,created_at) VALUES (${email},${input.org},${input.repo},${input.runtime},${input.access},${now}) ON CONFLICT (email,org,repo,runtime) DO UPDATE SET access=${input.access}`;
@@ -382,13 +407,21 @@ class PgAuthStore implements AuthStore {
     const [o] = await this.sql`SELECT name FROM orgs WHERE name=${org}`;
     if (!o) throw new NotFoundError(`org '${org}' not found`);
     validateScopes(scopes, org);
+    if (userEmail !== null) {
+      const [user] = await this.sql`SELECT verified_at FROM users WHERE email=${userEmail}`;
+      if (!user) throw new NotFoundError("user not found");
+      if (user.verified_at === null)
+        throw new UnauthorizedError("PLUTO_EMAIL_UNVERIFIED", "email unverified");
+    }
+    if (service !== null && !(await this.service(org, service)))
+      throw new NotFoundError("service not found");
     const id = randomBytes(ID_BYTES).toString("base64url"),
       secret = randomBytes(SECRET_BYTES).toString("base64url"),
       salt = randomBytes(SALT_BYTES).toString("base64url"),
       hash = scryptSync(secret, salt, SCRYPT_KEYLEN).toString("base64url"),
       createdAt = Date.now();
     await this
-      .sql`INSERT INTO auth_tokens (id,org,hash,salt,scopes,label,user_email,created_at,expires_at,revoked_at) VALUES (${id},${org},${hash},${salt},${JSON.stringify(scopes)},${label},${userEmail},${createdAt},${expiresAt},NULL)`;
+      .sql`INSERT INTO auth_tokens (id,org,hash,salt,scopes,label,user_email,service,created_at,expires_at,revoked_at) VALUES (${id},${org},${hash},${salt},${JSON.stringify(scopes)},${label},${userEmail},${service},${createdAt},${expiresAt},NULL)`;
     return {
       plaintext: `${TOKEN_PREFIX}${id}_${secret}`,
       record: { id, org, scopes, label, createdAt, expiresAt, revokedAt: null, userEmail, service },
@@ -400,7 +433,7 @@ class PgAuthStore implements AuthStore {
     const id = rem.slice(0, ID_LENGTH),
       secret = rem.slice(ID_LENGTH + 1);
     const [row] = await this
-      .sql`SELECT id,org,hash,salt,scopes,label,user_email,created_at,expires_at,revoked_at FROM auth_tokens WHERE id=${id}`;
+      .sql`SELECT id,org,hash,salt,scopes,label,user_email,service,created_at,expires_at,revoked_at FROM auth_tokens WHERE id=${id}`;
     if (!row) throw new UnauthorizedError();
     const computed = scryptSync(secret, row.salt, SCRYPT_KEYLEN),
       stored = Buffer.from(row.hash, "base64url");
@@ -414,8 +447,21 @@ class PgAuthStore implements AuthStore {
   }
   async listTokens(org: string): Promise<readonly TokenRecord[]> {
     const rows = await this
-      .sql`SELECT id,org,hash,salt,scopes,label,user_email,created_at,expires_at,revoked_at FROM auth_tokens WHERE org=${org} ORDER BY created_at DESC`;
+      .sql`SELECT id,org,hash,salt,scopes,label,user_email,service,created_at,expires_at,revoked_at FROM auth_tokens WHERE org=${org} ORDER BY created_at DESC`;
     return rows.map(tokenRow);
+  }
+  async updateTokenScopes(
+    id: string,
+    org: string,
+    scopes: readonly TokenScope[],
+  ): Promise<TokenRecord> {
+    validateScopes(scopes, org);
+    const serialized = JSON.stringify(scopes);
+    const rows = await this
+      .sql`UPDATE auth_tokens SET scopes=${serialized} WHERE id=${id} AND org=${org} AND revoked_at IS NULL RETURNING id,org,hash,salt,scopes,label,user_email,service,created_at,expires_at,revoked_at`;
+    const row = rows[0];
+    if (!row) throw new NotFoundError(`token '${id}' not found or already revoked`);
+    return tokenRow(row);
   }
   async switchTokenOrg(id: string, org: string): Promise<void> {
     const scopes = JSON.stringify([{ path: `${org}/_session`, access: "read" }]);
@@ -437,59 +483,16 @@ class PgAuthStore implements AuthStore {
   }
 }
 
-function resolveSqliteKeynameIdentity(
-  db: DB,
-  input: { subject: string; email: string; emailVerified: boolean },
-): UserRecord {
-  if (!input.emailVerified)
+async function resolveBoundIdentity(
+  auth: AuthStore,
+  input: Parameters<AuthStore["resolveKeynameIdentity"]>[0],
+): Promise<UserRecord> {
+  if (input.emailVerified !== true)
     throw new UnauthorizedError("PLUTO_EMAIL_UNVERIFIED", "Keyname email is not verified");
-  const email = input.email.trim().toLowerCase();
-  const bySubject = db
-    .prepare("SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject = ?")
-    .get(input.subject) as any;
-  if (bySubject) return userRow(bySubject);
-  const byLegacyEmail = db
-    .prepare(
-      "SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE LOWER(keyname_subject) = ? AND keyname_subject LIKE '%@%'",
-    )
-    .get(email) as any;
-  if (byLegacyEmail) {
-    const verifiedAt = byLegacyEmail.verified_at ?? Date.now();
-    const claimed = db
-      .prepare(
-        "UPDATE users SET keyname_subject = ?, verified_at = ? WHERE email = ? AND LOWER(keyname_subject) = ?",
-      )
-      .run(input.subject, verifiedAt, byLegacyEmail.email, email);
-    if (claimed.changes === 1) return userRow({ ...byLegacyEmail, verified_at: verifiedAt });
-  }
-  const byEmail = db
-    .prepare("SELECT email,verified_at,created_at,totp_enabled_at,keyname_subject FROM users WHERE email = ?")
-    .get(email) as any;
-  if (!byEmail) {
-    if ((process.env.DOTLOCKER_KEYNAME_CLAIM_SINGLE_LEGACY_USER ?? process.env.PLUTO_KEYNAME_CLAIM_SINGLE_LEGACY_USER) === "true") {
-      const candidates = db
-        .prepare("SELECT email,verified_at,created_at,totp_enabled_at FROM users WHERE keyname_subject IS NULL ORDER BY created_at LIMIT 2")
-        .all() as any[];
-      if (candidates.length === 1) {
-        const candidate = candidates[0];
-        const verifiedAt = candidate.verified_at ?? Date.now();
-        const claimed = db
-          .prepare("UPDATE users SET keyname_subject = ?, verified_at = ? WHERE email = ? AND keyname_subject IS NULL")
-          .run(input.subject, verifiedAt, candidate.email);
-        if (claimed.changes === 1) return userRow({ ...candidate, verified_at: verifiedAt });
-      }
-    }
-    throw new NotFoundError(`No Pluto account is provisioned for '${email}'`);
-  }
-  if (byEmail.keyname_subject && byEmail.keyname_subject !== input.subject)
-    throw new ConflictError("Pluto account is already linked to another Keyname identity");
-  const verifiedAt = byEmail.verified_at ?? Date.now();
-  db.prepare("UPDATE users SET keyname_subject = ?, verified_at = ? WHERE email = ?").run(
-    input.subject,
-    verifiedAt,
-    email,
-  );
-  return userRow({ ...byEmail, verified_at: verifiedAt });
+  if (!authorityId.safeParse(input.subject).success) throw new ForbiddenError();
+  const user = await auth.boundKeynameUser(input.subject);
+  if (!user) throw new ForbiddenError();
+  return user;
 }
 
 function accessibleOrgsSqlite(db: DB, email: string): string[] {
@@ -504,9 +507,9 @@ function accessibleOrgsSqlite(db: DB, email: string): string[] {
 function userRow(r: any): UserRecord {
   return {
     email: r.email,
-    verifiedAt: r.verified_at,
+    verifiedAt: r.verified_at == null ? null : Number(r.verified_at),
     createdAt: Number(r.created_at),
-    totpEnabledAt: r.totp_enabled_at ?? null,
+    totpEnabledAt: r.totp_enabled_at == null ? null : Number(r.totp_enabled_at),
   };
 }
 function tokenRow(r: any): TokenRecord {
@@ -519,7 +522,7 @@ function tokenRow(r: any): TokenRecord {
     expiresAt: r.expires_at === null ? null : Number(r.expires_at),
     revokedAt: r.revoked_at === null ? null : Number(r.revoked_at),
     userEmail: r.user_email ?? null,
-    service: null,
+    service: r.service ?? null,
   };
 }
 function grantRows(rows: any[]): GrantRecord[] {
@@ -539,9 +542,6 @@ function userGrantSql(hasOrg: boolean): string {
 }
 function orgGrantSql(): string {
   return `SELECT 'org' kind,email,org,NULL repo,NULL runtime,'admin' access,created_at FROM org_memberships WHERE org=$1 UNION ALL SELECT 'repo',email,org,repo,NULL,access,created_at FROM repo_grants WHERE org=$2 UNION ALL SELECT 'runtime',email,org,repo,runtime,access,created_at FROM runtime_grants WHERE org=$3`;
-}
-function accessAllows(grant: string, request: Access): boolean {
-  return grant === "admin" || grant === request || (grant === "write" && request === "read");
 }
 function assertName(name: string): void {
   if (!isValidSegment(name)) throw new InvalidPathError("invalid segment", name);

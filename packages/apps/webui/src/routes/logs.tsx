@@ -1,39 +1,31 @@
 import { createRoute } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Badge, Button, Card, Input, Skeleton, Text } from "@dotlocker/ui";
-import { SettingsLayoutRoute } from "./settings-layout";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Badge, Button, Card, Input, Skeleton, Table, Text } from "@dotlocker/ui";
+import { AdminLayoutRoute } from "./admin-layout";
 import { useSession } from "~webui/lib/session";
-import type { AuditEntry } from "~webui/lib/api";
 
 export const LogsRoute = createRoute({
-  getParentRoute: () => SettingsLayoutRoute,
+  getParentRoute: () => AdminLayoutRoute,
   path: "/logs",
   component: LogsPage,
 });
 
 function LogsPage() {
-  const { api, org } = useSession();
-  const [events, setEvents] = useState<AuditEntry[]>([]);
+  const { api, org, me } = useSession();
   const [query, setQuery] = useState("");
   const [action, setAction] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      setEvents((await api.audit(org, 500)).audit);
-    } catch (reason) {
-      setError(`Admin logs require organization-admin access. ${JSON.stringify(reason)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [api, org]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const log = useQuery({
+    queryKey: ["audit", org, me?.token.id],
+    enabled: !!me && me.token.org === org,
+    queryFn: ({ signal }) => api.audit(org, 500, signal),
+    gcTime: 0,
+  });
+  const loading = log.isPending || log.isFetching;
+  const error = log.isError
+    ? "Could not verify admin logs. Check your organization-admin access."
+    : "";
+  const events = !loading && !error ? (log.data?.audit ?? []) : [];
 
   const actions = useMemo(() => [...new Set(events.map((event) => event.action))].sort(), [events]);
   const visible = useMemo(() => {
@@ -70,7 +62,12 @@ function LogsPage() {
           </Text>
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void load()}>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={loading}
+            onClick={() => void log.refetch()}
+          >
             Refresh
           </Button>
           <Button variant="secondary" size="sm" disabled={!visible.length} onClick={exportJson}>
@@ -105,7 +102,7 @@ function LogsPage() {
         </div>
       )}
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[960px] border-collapse text-left">
+        <Table caption="Audit events" className="w-full min-w-[960px] border-collapse text-left">
           <thead>
             <tr className="border-b border-[var(--pl-line)] bg-[var(--pl-surface)] text-[10px] font-bold uppercase tracking-wider text-[var(--pl-subtle)]">
               <th className="px-5 py-3">Time</th>
@@ -167,6 +164,9 @@ function LogsPage() {
                       title={event.path}
                     >
                       {event.path}
+                      {event.action === "access_request" && event.warning && (
+                        <span className="block whitespace-normal font-sans">{event.warning}</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-[var(--pl-muted)]">
                       {event.tokenId ?? "anonymous"}
@@ -182,7 +182,7 @@ function LogsPage() {
                   </tr>
                 ))}
           </tbody>
-        </table>
+        </Table>
         {!visible.length && !loading && !error && (
           <div className="py-14 text-center text-sm text-[var(--pl-muted)]">
             No events match these filters.

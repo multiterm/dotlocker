@@ -53,21 +53,22 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1109.0",
     "@fastify/rate-limit": "^10.0.0",
+    "@types/better-sqlite3": "^7.6.10",
+    "@types/yargs": "catalog:",
     "better-sqlite3": "^11.0.0",
     "drizzle-orm": "^0.45.2",
     "fastify": "^5.0.0",
-    "jiti": "^2.7.0",
+    "jiti": "catalog:",
     "postgres": "^3.4.9",
-    "prompts": "^2.4.2",
-    "yargs": "^17.7.0",
-    "zod": "^4.4.3"
+    "prompts": "catalog:",
+    "yargs": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@dotlocker/client": "workspace:*",
     "@dotlocker/server": "workspace:*",
     "@dotlocker/shared": "workspace:*",
-    "@dotlocker/webui": "workspace:*",
-    "@types/yargs": "^17.0.33"
+    "@dotlocker/webui": "workspace:*"
   },
   "repository": {
     "type": "git",

@@ -9,6 +9,9 @@
       "default": "./dist/index.js"
     }
   },
+  "dependencies": {
+    "zod": "catalog:"
+  },
   "rune": {
     "extends": "../../../configs/rune.config.ts",
     "scripts": {

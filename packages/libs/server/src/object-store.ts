@@ -1,16 +1,19 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { NotFoundError, PayloadTooLargeError } from "@dotlocker/shared";
+import { normalizePath, NotFoundError, PayloadTooLargeError } from "@dotlocker/shared";
 import { FileStore } from "./files.js";
+import type { BlobInfo } from "./retention.js";
 
 export interface ObjectStore {
+  ready?(): Promise<void>;
   read(storagePath: string): Promise<Buffer>;
   exists(storagePath: string): Promise<boolean>;
   write(storagePath: string, body: Buffer): Promise<void>;
@@ -23,6 +26,9 @@ export interface ObjectStore {
 
 export class FilesystemObjectStore implements ObjectStore {
   constructor(private readonly store: FileStore) {}
+  async ready() {
+    this.store.ready();
+  }
   async read(path: string) {
     return this.store.read(path);
   }
@@ -34,6 +40,9 @@ export class FilesystemObjectStore implements ObjectStore {
   }
   async writeBlob(body: Buffer) {
     return this.store.writeBlob(body);
+  }
+  inventory() {
+    return this.store.inventory();
   }
   async readBlob(sha256: string) {
     return this.store.readBlob(sha256);
@@ -73,6 +82,11 @@ export class S3ObjectStore implements ObjectStore {
     });
   }
 
+  async ready() {
+    await this.client.send(new HeadBucketCommand({ Bucket: this.options.bucket }), {
+      abortSignal: AbortSignal.timeout(3000),
+    });
+  }
   async read(storagePath: string): Promise<Buffer> {
     return this.get(`files/${safePath(storagePath)}`, storagePath);
   }
@@ -116,10 +130,50 @@ export class S3ObjectStore implements ObjectStore {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.options.bucket, Key: key }));
   }
   async list(prefix: string): Promise<readonly string[]> {
-    return this.listKeys(`files/${safePath(prefix).replace(/\/$/, "")}/`);
+    normalizePath(`${prefix}/_`);
+    return this.listKeys(`files/${prefix}/`);
   }
   async listOrg(org: string): Promise<readonly string[]> {
+    if (normalizePath(`${org}/_`).org !== org) throw new NotFoundError("Invalid organization");
     return this.list(org);
+  }
+
+  // A partial or cycling listing must never appear to be a complete view of
+  // either the path projection or the retained blob inventory.
+  private async *pages(prefix: string) {
+    const seen = new Set<string>();
+    let token: string | undefined;
+    const signal = AbortSignal.timeout(60_000);
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.options.bucket,
+          Prefix: prefix,
+          ContinuationToken: token,
+        }),
+        { abortSignal: signal },
+      );
+      token = page.NextContinuationToken;
+      if (page.IsTruncated !== Boolean(token) || (token && (seen.has(token) || seen.size >= 1000)))
+        throw new Error("Incomplete S3 inventory");
+      if (token) seen.add(token);
+      yield page.Contents ?? [];
+    } while (token);
+  }
+
+  async *inventory(): AsyncIterable<BlobInfo> {
+    for await (const page of this.pages("objects/")) {
+      for (const object of page) {
+        const match = object.Key?.match(/^objects\/([a-f0-9]{2})\/([a-f0-9]{62})$/);
+        if (!match || object.Size === undefined || !object.LastModified)
+          throw new Error("Incomplete S3 inventory");
+        yield {
+          sha256: match[1] + match[2],
+          bytes: object.Size,
+          modifiedAt: object.LastModified.getTime(),
+        };
+      }
+    }
   }
 
   private async put(key: string, body: Buffer): Promise<void> {
@@ -140,21 +194,17 @@ export class S3ObjectStore implements ObjectStore {
     }
   }
   private async listKeys(prefix: string): Promise<readonly string[]> {
-    const out: string[] = [];
-    let token: string | undefined;
-    do {
-      const response = await this.client.send(
-        new ListObjectsV2Command({
-          Bucket: this.options.bucket,
-          Prefix: prefix,
-          ContinuationToken: token,
-        }),
-      );
-      for (const object of response.Contents ?? [])
-        if (object.Key?.startsWith("files/")) out.push(object.Key.slice(6));
-      token = response.NextContinuationToken;
-    } while (token);
-    return out.sort();
+    const out = new Set<string>();
+    for await (const page of this.pages(prefix)) {
+      for (const { Key } of page) {
+        if (!Key?.startsWith(prefix) || out.size >= 100_000)
+          throw new Error("Incomplete S3 inventory");
+        const path = safePath(Key.slice("files/".length));
+        if (out.has(path)) throw new Error("Duplicate path in S3 inventory");
+        out.add(path);
+      }
+    }
+    return [...out].sort();
   }
   private checkSize(body: Buffer): void {
     if (body.length > this.maxBytes)
@@ -163,8 +213,12 @@ export class S3ObjectStore implements ObjectStore {
 }
 
 export function objectStoreFromEnvironment(fallback: FileStore): ObjectStore {
-  const endpoint = process.env.DOTLOCKER_S3_ENDPOINT;
-  if (!endpoint) return new FilesystemObjectStore(fallback);
+  return configuredS3Store() ?? new FilesystemObjectStore(fallback);
+}
+
+export function configuredS3Store(): S3ObjectStore | undefined {
+  if (!Object.keys(process.env).some((key) => key.startsWith("DOTLOCKER_S3_"))) return undefined;
+  const endpoint = required("DOTLOCKER_S3_ENDPOINT");
   const bucket = required("DOTLOCKER_S3_BUCKET");
   return new S3ObjectStore({
     endpoint,
@@ -176,14 +230,11 @@ export function objectStoreFromEnvironment(fallback: FileStore): ObjectStore {
 }
 
 function safePath(value: string): string {
-  const normalized = value.replaceAll("\\", "/").replace(/^\/+/, "");
-  if (!normalized || normalized.split("/").some((part) => !part || part === "." || part === ".."))
-    throw new NotFoundError(`'${value}' not found`);
-  return normalized;
+  return normalizePath(value).joined;
 }
 function required(name: string): string {
   const value = process.env[name]?.trim();
-  if (!value) throw new Error(`${name} is required when DOTLOCKER_S3_ENDPOINT is configured`);
+  if (!value) throw new Error(`${name} is required for S3 storage`);
   return value;
 }
 function missing(error: unknown): boolean {

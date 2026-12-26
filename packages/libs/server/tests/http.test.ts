@@ -12,9 +12,12 @@ import {
   createUser,
   grantOrgAdmin,
   grantRuntime,
+  webhookBatch,
   type DB,
 } from "../src/index.js";
 import type { FastifyInstance } from "fastify";
+import { humanHeaders, mockAuthority } from "./authority-fixture.js";
+import { sqliteAuthStore } from "../src/auth-store.js";
 
 describe("HTTP layer", () => {
   let db: DB;
@@ -43,6 +46,7 @@ describe("HTTP layer", () => {
       scopes: [
         { path: "acme/payments/**", access: "read" },
         { path: "acme/payments/api/.env.staging", access: "write" },
+        { path: "acme/payments/api/banner.txt", access: "write" },
       ],
       label: "publisher",
     }).plaintext;
@@ -61,6 +65,7 @@ describe("HTTP layer", () => {
     delete process.env.PLUTO_BOOTSTRAP_KEYNAME_DOMAINS;
     delete process.env.PLUTO_BOOTSTRAP_ORG;
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     await app.close();
     rmSync(root, { recursive: true, force: true });
   });
@@ -82,6 +87,15 @@ describe("HTTP layer", () => {
   });
 
   describe("auth", () => {
+    async function scopedLogin(userEmail: string, subject: string) {
+      const { authority } = mockAuthority();
+      Object.assign(authority.token, { userEmail, subject });
+      await app.close();
+      app = await buildServer({ db, store });
+      return () =>
+        app.inject({ method: "POST", url: "/v1/auth/keyname/session", headers: humanHeaders });
+    }
+
     it("establishes a Pluto session from an auth.js access token without replacing the user", async () => {
       createUser(db, {
         email: "keyname@example.com",
@@ -89,32 +103,13 @@ describe("HTTP layer", () => {
         verified: true,
       });
       grantOrgAdmin(db, "keyname@example.com", "acme");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              JSON.stringify({
-                authenticated: true,
-                session: {
-                  id: "kn-session",
-                  userEmail: "keyname@example.com",
-                  principalType: "user",
-                  subject: "kn_subject_123",
-                  expiresAt: Date.now() + 60_000,
-                  revokedAt: null,
-                },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            ),
-        ),
+      const login = await scopedLogin("keyname@example.com", "kn_subject_123");
+      expect((await login()).statusCode).toBe(403);
+      db.prepare("UPDATE users SET keyname_subject = ? WHERE email = ?").run(
+        "kn_subject_123",
+        "keyname@example.com",
       );
-
-      const response = await app.inject({
-        method: "POST",
-        url: "/v1/auth/keyname/session",
-        headers: { authorization: "Bearer keyname-access-token" },
-      });
+      const response = await login();
 
       expect(response.statusCode).toBe(200);
       expect(JSON.stringify(response.headers["set-cookie"])).toContain("auth_token=");
@@ -123,37 +118,28 @@ describe("HTTP layer", () => {
       ).toMatchObject({ keyname_subject: "kn_subject_123" });
     });
 
-    it("bootstraps the first allowed Keyname user on an empty deployment", async () => {
+    it("requires explicit provisioning of the first allowed Keyname user even on an empty deployment", async () => {
       db.exec("DELETE FROM tokens; DELETE FROM orgs;");
       process.env.PLUTO_BOOTSTRAP_FIRST_KEYNAME_USER = "true";
       process.env.PLUTO_BOOTSTRAP_KEYNAME_DOMAINS = "honeycluster.io";
       process.env.PLUTO_BOOTSTRAP_ORG = "honeycluster";
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              JSON.stringify({
-                authenticated: true,
-                session: {
-                  id: "kn-bootstrap-session",
-                  userEmail: "owner@honeycluster.io",
-                  principalType: "user",
-                  subject: "kn_bootstrap_subject",
-                  expiresAt: Date.now() + 60_000,
-                  revokedAt: null,
-                },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            ),
-        ),
-      );
-
-      const response = await app.inject({
-        method: "POST",
-        url: "/v1/auth/keyname/session",
-        headers: { authorization: "Bearer keyname-access-token" },
+      const login = await scopedLogin("owner@honeycluster.io", "kn_bootstrap_subject");
+      vi.stubEnv("DOTLOCKER_TENANCY_ORGANIZATIONS", '{"honeycluster":"org-one"}');
+      vi.stubEnv("DOTLOCKER_TENANCY_PROJECTS", "{}");
+      expect((await login()).statusCode).toBe(403);
+      expect(await sqliteAuthStore(db).isEmpty()).toBe(true);
+      // Synthetic operator setup is separate from HTTP authentication.
+      createUser(db, {
+        email: "owner@honeycluster.io",
+        password: "synthetic-password-only",
+        verified: true,
       });
+      db.prepare("UPDATE users SET keyname_subject = ? WHERE email = ?").run(
+        "kn_bootstrap_subject",
+        "owner@honeycluster.io",
+      );
+      await sqliteAuthStore(db).createOrganization("honeycluster", "owner@honeycluster.io");
+      const response = await login();
 
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({
@@ -167,7 +153,7 @@ describe("HTTP layer", () => {
       ).toMatchObject({ role: "org_admin" });
     });
 
-    it("upgrades a legacy Keyname email link to the immutable subject", async () => {
+    it("requires a separate legacy Keyname email link upgrade to the immutable subject", async () => {
       createUser(db, {
         email: "admin@legacy.invalid",
         password: "existing-password-is-retained",
@@ -178,32 +164,27 @@ describe("HTTP layer", () => {
         "owner@honeycluster.io",
         "admin@legacy.invalid",
       );
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              JSON.stringify({
-                authenticated: true,
-                session: {
-                  id: "kn-legacy-email-session",
-                  userEmail: "owner@honeycluster.io",
-                  principalType: "user",
-                  subject: "kn_immutable_subject",
-                  expiresAt: Date.now() + 60_000,
-                  revokedAt: null,
-                },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            ),
-        ),
-      );
-
-      const response = await app.inject({
-        method: "POST",
-        url: "/v1/auth/keyname/session",
-        headers: { authorization: "Bearer keyname-access-token" },
+      const login = await scopedLogin("owner@honeycluster.io", "kn_immutable_subject");
+      expect((await login()).statusCode).toBe(403);
+      const offline = sqliteAuthStore(db);
+      expect(await offline.keynameIdentity("admin@legacy.invalid")).toBe("owner@honeycluster.io");
+      const identity = {
+        email: "owner@honeycluster.io",
+        subject: "kn_immutable_subject",
+        emailVerified: true,
+      };
+      await expect(offline.resolveKeynameIdentity(identity)).rejects.toMatchObject({ status: 403 });
+      expect(await offline.keynameIdentity("admin@legacy.invalid")).toBe(identity.email);
+      // Simulate separately reviewed binding by exact local account and prior value.
+      expect(
+        db
+          .prepare("UPDATE users SET keyname_subject=? WHERE email=? AND keyname_subject=?")
+          .run(identity.subject, "admin@legacy.invalid", identity.email).changes,
+      ).toBe(1);
+      await expect(offline.resolveKeynameIdentity(identity)).resolves.toMatchObject({
+        email: "admin@legacy.invalid",
       });
+      const response = await login();
 
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({ userEmail: "admin@legacy.invalid" });
@@ -212,7 +193,7 @@ describe("HTTP layer", () => {
       ).toMatchObject({ keyname_subject: "kn_immutable_subject" });
     });
 
-    it("can claim the sole legacy account once during the Keyname migration", async () => {
+    it("keeps sole legacy account migration out of the HTTP sign-in path", async () => {
       process.env.PLUTO_KEYNAME_CLAIM_SINGLE_LEGACY_USER = "true";
       createUser(db, {
         email: "admin@legacy.invalid",
@@ -220,32 +201,26 @@ describe("HTTP layer", () => {
         verified: true,
       });
       grantOrgAdmin(db, "admin@legacy.invalid", "acme");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              JSON.stringify({
-                authenticated: true,
-                session: {
-                  id: "kn-migration-session",
-                  userEmail: "operator@example.com",
-                  principalType: "user",
-                  subject: "kn_migrated_subject",
-                  expiresAt: Date.now() + 60_000,
-                  revokedAt: null,
-                },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            ),
-        ),
-      );
-
-      const response = await app.inject({
-        method: "POST",
-        url: "/v1/auth/keyname/session",
-        headers: { authorization: "Bearer keyname-access-token" },
-      });
+      const login = await scopedLogin("operator@example.com", "kn_migrated_subject");
+      expect((await login()).statusCode).toBe(403);
+      const offline = sqliteAuthStore(db);
+      expect(await offline.keynameIdentity("admin@legacy.invalid")).toBeNull();
+      for (const email of ["operator@example.com", "admin@legacy.invalid"]) {
+        await expect(
+          offline.resolveKeynameIdentity({
+            email,
+            subject: "kn_migrated_subject",
+            emailVerified: true,
+          }),
+        ).rejects.toMatchObject({ status: 403 });
+        expect(await offline.keynameIdentity("admin@legacy.invalid")).toBeNull();
+      }
+      expect(
+        db
+          .prepare("UPDATE users SET keyname_subject=? WHERE email=? AND keyname_subject IS NULL")
+          .run("kn_migrated_subject", "admin@legacy.invalid").changes,
+      ).toBe(1);
+      const response = await login();
 
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({ org: "acme", userEmail: "admin@legacy.invalid" });
@@ -314,8 +289,35 @@ describe("HTTP layer", () => {
     });
   });
 
+  it("retains redacted Fastify input, payload and rate-limit status codes", async () => {
+    const put = (type: string, payload: string | Buffer) =>
+      app.inject({
+        method: "PUT",
+        url: "/v1/files/acme/payments/api/banner.txt",
+        headers: { authorization: `Bearer ${acmeWriteToken}`, "content-type": type },
+        payload,
+      });
+    const oversized = await put("application/octet-stream", Buffer.alloc(256 * 1024 + 1));
+    expect(oversized.statusCode).toBe(413);
+    expect(oversized.json()).toEqual({ error: "PLUTO_PAYLOAD_TOO_LARGE" });
+    const invalid = await put("application/json", '{"fixture":');
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json()).toEqual({ error: "PLUTO_INVALID_BODY" });
+    const unsupported = await put("image/jpg", "fixture");
+    expect(unsupported.statusCode).toBe(415);
+    expect(unsupported.json()).toEqual({ error: "PLUTO_UNSUPPORTED_MEDIA_TYPE" });
+    await app.close();
+    app = await buildServer({ db, store, rateLimit: { defaultsPerMinute: 1 } });
+    const probe = () => app.inject({ url: "/v1/ready" });
+    expect((await probe()).statusCode).toBe(200);
+    const limited = await probe();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json()).toEqual({ error: "PLUTO_RATE_LIMITED" });
+  });
+
   describe("PUT /v1/files", () => {
     it("writes within write scope", async () => {
+      const encrypted = `EXAMPLE=encrypted:${"A".repeat(132)}`;
       const r = await app.inject({
         method: "PUT",
         url: "/v1/files/acme/payments/api/.env.staging",
@@ -323,15 +325,22 @@ describe("HTTP layer", () => {
           authorization: `Bearer ${acmeWriteToken}`,
           "content-type": "application/octet-stream",
         },
-        payload: Buffer.from("encrypted"),
+        payload: Buffer.from(encrypted),
       });
       expect(r.statusCode).toBe(204);
-      expect(store.read("acme/payments/api/.env.staging").toString()).toBe("encrypted");
+      expect(store.read("acme/payments/api/.env.staging").toString()).toBe(encrypted);
+      const shared = await app.inject({
+        method: "POST",
+        url: "/v1/public-files",
+        headers: { authorization: `Bearer ${acmeWriteToken}` },
+        payload: { path: "acme/payments/api/.env.staging" },
+      });
+      expect(shared.statusCode).toBe(403);
     });
 
     it("publishes and revokes an opt-in public asset", async () => {
-      const path = "acme/payments/api/.env.staging";
-      await app.inject({
+      const path = "acme/payments/api/banner.txt";
+      const uploaded = await app.inject({
         method: "PUT",
         url: `/v1/files/${path}`,
         headers: {
@@ -340,6 +349,7 @@ describe("HTTP layer", () => {
         },
         payload: Buffer.from("public-body"),
       });
+      expect(uploaded.statusCode).toBe(204);
       const published = await app.inject({
         method: "POST",
         url: "/v1/public-files",
@@ -393,6 +403,104 @@ describe("HTTP layer", () => {
   });
 
   describe("auth API + grants", () => {
+    it("does not issue standalone sessions for bound subjects or malformed selectors and deadlines", async () => {
+      const email = "standalone@example.test";
+      const password = "fixture-password-only";
+      createUser(db, { email, password, verified: true });
+      grantOrgAdmin(db, email, "acme");
+      vi.stubEnv("PLUTO_TRUST_TAILSCALE_HEADERS", "true");
+      const login = (payload: object) =>
+        app.inject({
+          method: "POST",
+          url: "/v1/auth/login",
+          payload: { email, password, ...payload },
+        });
+      const proxy = (payload: object) =>
+        app.inject({
+          method: "POST",
+          url: "/v1/auth/tailscale",
+          headers: { "tailscale-user-login": email },
+          payload: { org: "acme", ...payload },
+        });
+      for (const invalid of [
+        { org: "/bad" },
+        { label: "keyname:other" },
+        { expiresSeconds: 1.25 },
+        { expiresSeconds: -2 },
+        { expiresSeconds: "never" },
+        { expiresSeconds: 43_201 },
+      ]) {
+        expect((await login(invalid)).statusCode).toBe(400);
+        expect((await proxy(invalid)).statusCode).toBe(400);
+      }
+      db.prepare("UPDATE users SET keyname_subject=? WHERE email=?").run("usr_bound", email);
+      for (const send of [login, proxy]) expect((await send({})).statusCode).toBe(403);
+      expect(
+        db.prepare("SELECT COUNT(*) AS count FROM tokens WHERE user_email=?").get(email),
+      ).toEqual({ count: 0 });
+    });
+
+    it("does not disclose other organizations or broader owner grants to a narrow product key", async () => {
+      const email = "limited@example.test";
+      createUser(db, { email, password: "synthetic-login-only", verified: true });
+      for (const org of ["acme", "beta"]) grantOrgAdmin(db, email, org);
+      const scopes = [{ path: "acme/app/dev/notes", access: "read" as const }];
+      const key = mintToken(db, { org: "acme", userEmail: email, scopes });
+      const result = await app.inject({
+        url: "/v1/me",
+        headers: { authorization: `Bearer ${key.plaintext}` },
+      });
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({
+        token: { org: "acme", scopes },
+        orgs: ["acme"],
+        grants: [],
+      });
+      expect(result.body).not.toContain("beta");
+    });
+
+    it("rejects reserved and non-displayable labels and contradictory proxy identities before issuance", async () => {
+      const email = "labels@example.test",
+        password = "synthetic-login-only";
+      createUser(db, { email, password, verified: true });
+      grantOrgAdmin(db, email, "acme");
+      vi.stubEnv("PLUTO_TRUST_TAILSCALE_HEADERS", "true");
+      const proxy = await app.inject({
+        method: "POST",
+        url: "/v1/auth/tailscale",
+        headers: { "tailscale-user-login": email, "x-webauth-user": "other@example.test" },
+        payload: { org: "acme" },
+      });
+      expect(proxy.statusCode).toBe(400);
+      const login = (fields: object) =>
+        app.inject({
+          method: "POST",
+          url: "/v1/auth/login",
+          payload: { email, password, ...fields },
+        });
+      const session = await login({});
+      expect(session.statusCode).toBe(200);
+      for (const label of [
+        "keyname:other",
+        " KEYNAME:other",
+        "line\nbreak",
+        "bidi\u202e",
+        "z".repeat(257),
+      ]) {
+        expect((await login({ label })).statusCode).toBe(400);
+        const response = await app.inject({
+          method: "POST",
+          url: "/v1/tokens",
+          headers: { authorization: `Bearer ${session.json().token}` },
+          payload: { label, scopes: [{ path: "acme/**", access: "read" }] },
+        });
+        expect(response.statusCode).toBe(400);
+      }
+      expect(db.prepare("SELECT COUNT(*) AS n FROM tokens WHERE user_email=?").get(email)).toEqual({
+        n: 1,
+      });
+    });
+
     it("logs in a user and gates sync to runtime grants", async () => {
       createUser(db, {
         email: "agent@example.com",
@@ -459,15 +567,39 @@ describe("HTTP layer", () => {
         payload: { scopes: [{ path: "acme/portal/preview/**", access: "read" }], label: "agent" },
       });
       expect(minted.statusCode).toBe(200);
-      const id = (minted.json() as { record: { id: string } }).record.id;
+      const mintedBody = minted.json() as { token: string; record: { id: string } };
+      const id = mintedBody.record.id;
+      const updated = await app.inject({
+        method: "PATCH",
+        url: `/v1/tokens/${id}`,
+        headers: { authorization: `Bearer ${session}` },
+        payload: { scopes: [{ path: "acme/portal/preview/config/**", access: "read" }] },
+      });
+      expect(updated.statusCode).toBe(200);
+      expect((updated.json() as { record: { scopes: unknown[] } }).record.scopes).toEqual([
+        { path: "acme/portal/preview/config/**", access: "read" },
+      ]);
       const listed = await app.inject({
         method: "GET",
         url: "/v1/tokens",
         headers: { authorization: `Bearer ${session}` },
       });
-      expect((listed.json() as { tokens: Array<{ id: string; label: string }> }).tokens).toEqual([
-        expect.objectContaining({ id, label: "agent" }),
+      expect(
+        (listed.json() as { tokens: Array<{ id: string; label: string; scopes: unknown[] }> })
+          .tokens,
+      ).toEqual([
+        expect.objectContaining({
+          id,
+          label: "agent",
+          scopes: [{ path: "acme/portal/preview/config/**", access: "read" }],
+        }),
       ]);
+      const outsideEditedScope = await app.inject({
+        method: "GET",
+        url: "/v1/files/acme/portal/preview/.env",
+        headers: { authorization: `Bearer ${mintedBody.token}` },
+      });
+      expect(outsideEditedScope.statusCode).toBe(403);
       const revoked = await app.inject({
         method: "DELETE",
         url: `/v1/tokens/${id}`,
@@ -657,7 +789,7 @@ describe("HTTP layer", () => {
         headers: { authorization: `Bearer ${token}` },
         payload: {
           name: "runtime events",
-          url: "http://localhost:9876/pluto",
+          url: "https://hooks.example.test/pluto",
           events: ["put", "version"],
         },
       });
@@ -672,7 +804,13 @@ describe("HTTP layer", () => {
         payload: Buffer.from("hook"),
       });
       expect(put.statusCode).toBe(204);
-      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      expect(fetchMock).not.toHaveBeenCalled();
+      const count = await webhookBatch(
+        { db },
+        async (_org, url, init) => (await fetch(url, init)).status,
+      );
+      expect(count).toBe(1);
+      expect(fetchMock).toHaveBeenCalledOnce();
       const request = fetchMock.mock.calls[0];
       expect((request?.[1] as RequestInit).headers).toMatchObject({
         "x-pluto-event": "pluto.put",

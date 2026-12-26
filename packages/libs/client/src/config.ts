@@ -1,12 +1,10 @@
 // #region -- Client config resolution ----------------------
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
 import { createJiti } from "jiti";
 import { z } from "zod";
-import { ConfigError } from "@dotlocker/shared";
-
-const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+import { clientNamePattern as NAME_RE, ConfigError } from "@dotlocker/shared";
 
 export const clientConfigSchema = z.object({
   server: z.string().optional(),
@@ -18,10 +16,12 @@ export const clientConfigSchema = z.object({
   runtime: z.string().regex(NAME_RE, "invalid runtime name").optional(),
   targetDir: z.string().optional(),
   autoDetect: z.boolean().optional(),
-  runtimeMap: z.record(z.string(), z.string()).optional(),
+  runtimeMap: z.record(z.string().regex(NAME_RE), z.string().regex(NAME_RE)).optional(),
+  profile: z.enum(["sandblocks", "local"]).optional(),
+  required: z.array(z.string().regex(/^[A-Za-z_]\w*$/)).optional(),
   token: z
     .never({
-      error: "'token' must not be set in config files; use DOTLOCKER_TOKEN env var or --token flag",
+      error: "'token' must not be set in config files; use a private DOTLOCKER_TOKEN binding",
     })
     .optional(),
 });
@@ -46,6 +46,9 @@ export interface ResolvedFramework {
   readonly repo: string;
   readonly runtime: string;
   readonly targetDir: string;
+  readonly managed?: boolean;
+  readonly required?: readonly string[];
+  readonly workspace?: string;
   /** Known runtime names used to avoid uploading other runtime directories. */
   readonly runtimeNames: readonly string[];
   readonly sources: Partial<Record<ResolvedFields, Source>>;
@@ -80,9 +83,15 @@ export interface ConfigDiscoveryOptions {
 }
 
 export function discoverConfigFile(opts: ConfigDiscoveryOptions): string | null {
-  if (opts.configPath) {
+  if (opts.configPath !== undefined) {
     const abs = isAbsolute(opts.configPath) ? opts.configPath : resolve(opts.cwd, opts.configPath);
-    return existsSync(abs) ? abs : null;
+    if (!existsSync(abs) || !lstatSync(abs).isFile())
+      throw new ConfigError(
+        "PLUTO_CONFIG_MISSING",
+        `explicit configuration not found: ${abs}`,
+        "config",
+      );
+    return abs;
   }
   const candidates = [
     "dotlocker.config.ts",
@@ -99,10 +108,19 @@ export function discoverConfigFile(opts: ConfigDiscoveryOptions): string | null 
   ];
   let dir = resolve(opts.cwd);
   for (let i = 0; i < 32; i++) {
-    for (const c of candidates) {
-      const p = resolve(dir, c);
-      if (existsSync(p)) return p;
+    for (const base of [dir, resolve(dir, "config")]) {
+      if (lstatSync(base, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      for (const c of candidates) {
+        const p = resolve(base, c);
+        if (existsSync(p) && lstatSync(p).isFile()) return p;
+      }
     }
+    if (
+      dir === opts.stopAt ||
+      existsSync(resolve(dir, ".git")) ||
+      existsSync(resolve(dir, "pnpm-workspace.yaml"))
+    )
+      break;
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -115,8 +133,9 @@ export function discoverLocalSecretFile(cwd: string): string | null {
   for (let i = 0; i < 32; i++) {
     for (const name of [".locker.local.json", ".locker", ".pluto.local.json", ".pluto"]) {
       const p = resolve(dir, name);
-      if (existsSync(p) && statSync(p).isFile()) return p;
+      if (existsSync(p) && lstatSync(p).isFile()) return p;
     }
+    if (existsSync(resolve(dir, ".git")) || existsSync(resolve(dir, "pnpm-workspace.yaml"))) break;
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -138,10 +157,7 @@ export function loadLocalSecretFile(path: string): LocalSecretConfig {
         first.path.join("."),
       );
     }
-    throw new ConfigError(
-      "PLUTO_CONFIG_INVALID",
-      `failed to parse '${path}': ${(err as Error).message}`,
-    );
+    throw new ConfigError("PLUTO_CONFIG_INVALID", `failed to parse '${path}'`);
   }
 }
 
@@ -156,10 +172,7 @@ export function loadConfigFile(path: string): ClientConfig {
     return parseConfigObject(path, JSON.parse(readFileSync(path, "utf-8")));
   } catch (err: unknown) {
     if (err instanceof ConfigError) throw err;
-    throw new ConfigError(
-      "PLUTO_CONFIG_INVALID",
-      `failed to parse '${path}': ${(err as Error).message}`,
-    );
+    throw new ConfigError("PLUTO_CONFIG_INVALID", `failed to parse '${path}'`);
   }
 }
 
@@ -172,10 +185,7 @@ export async function loadConfigFileAsync(path: string): Promise<ClientConfig> {
         ? await createJiti(import.meta.url).import(path, { default: true })
         : JSON.parse(readFileSync(path, "utf-8"));
   } catch (err: unknown) {
-    throw new ConfigError(
-      "PLUTO_CONFIG_INVALID",
-      `failed to load '${path}': ${(err as Error).message}`,
-    );
+    throw new ConfigError("PLUTO_CONFIG_INVALID", `failed to load '${path}'`);
   }
   return parseConfigObject(path, raw);
 }
@@ -214,7 +224,13 @@ export async function resolveFramework(
   const env = opts.env ?? process.env;
   const configPath = discoverConfigFile({ cwd: opts.cwd, configPath: opts.flags.config });
   const fileConfig = configPath ? await loadConfigFileAsync(configPath) : {};
-  const localSecretPath = discoverLocalSecretFile(opts.cwd);
+  const managed =
+    fileConfig.profile === "sandblocks" ||
+    env.SANDBLOCKS_RUNTIME !== undefined ||
+    env.SANDBLOCKS_ENVIRONMENT !== undefined;
+  const root = configPath ? dirname(configPath) : resolve(opts.cwd);
+  const workspace = basename(root) === "config" && configPath ? dirname(root) : root;
+  const localSecretPath = managed ? null : discoverLocalSecretFile(opts.cwd);
   const localSecret = localSecretPath ? loadLocalSecretFile(localSecretPath) : {};
 
   const sources: Partial<Record<ResolvedFields, Source>> = {};
@@ -269,12 +285,16 @@ export async function resolveFramework(
     }
     throw new ConfigError(
       "PLUTO_CONFIG_MISSING",
-      `field '${field}' is required (set --${field}, DOTLOCKER_${field.toUpperCase()}, or add to ${configPath ?? "dotlocker.config.json"})`,
+      field === "token"
+        ? "A private DOTLOCKER_TOKEN binding is required"
+        : `field '${field}' is required (set --${field}, DOTLOCKER_${field.toUpperCase()}, or add to ${configPath ?? "dotlocker.config.json"})`,
       field,
     );
   }
 
-  const detectedRuntime = detectRuntime(fileConfig, env);
+  const detectedRuntime = managed
+    ? managedRuntime(fileConfig, env, opts.flags)
+    : detectRuntime(fileConfig, env);
   const runtime =
     opts.flags.runtime ??
     env.DOTLOCKER_RUNTIME ??
@@ -283,6 +303,14 @@ export async function resolveFramework(
     localSecret.runtime ??
     detectedRuntime ??
     "default";
+  if (
+    !NAME_RE.test(runtime) ||
+    (sources.repo !== "default" && !NAME_RE.test(out.repo!)) ||
+    !/^[a-z][a-z0-9-]{1,62}$/.test(out.org!)
+  )
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "invalid runtime namespace");
+  if (managed && (sources.org === "default" || sources.repo === "default"))
+    throw new ConfigError("PLUTO_CONFIG_MISSING", "managed runtime requires org and repo");
   out.runtime = runtime;
   sources.runtime = opts.flags.runtime
     ? "flag"
@@ -299,7 +327,10 @@ export async function resolveFramework(
     fileConfig.targetDir ??
     localSecret.targetDir ??
     ".locker";
-  out.targetDir = targetDir;
+  out.targetDir =
+    managed || (configPath && resolve(opts.cwd) !== workspace && !opts.flags.targetDir)
+      ? resolve(workspace, targetDir)
+      : targetDir;
   sources.targetDir = opts.flags.targetDir
     ? "flag"
     : env.DOTLOCKER_TARGET_DIR || env.PLUTO_TARGET_DIR
@@ -315,6 +346,9 @@ export async function resolveFramework(
     repo: out.repo!,
     runtime: out.runtime!,
     targetDir: out.targetDir!,
+    managed,
+    workspace,
+    required: fileConfig.required ?? [],
     runtimeNames: runtimeNames(fileConfig, out.runtime!),
     sources,
   };
@@ -329,11 +363,49 @@ function runtimeNames(config: ClientConfig, current: string): readonly string[] 
         "prod",
         "local",
         "preview",
+        "pre",
+        "development",
+        "production",
+        "staging",
         current,
         ...Object.values(config.runtimeMap ?? {}),
       ].filter((v) => NAME_RE.test(v)),
     ),
   ).sort();
+}
+
+function managedRuntime(config: ClientConfig, env: NodeJS.ProcessEnv, flags: CliFlags): string {
+  const map = config.runtimeMap;
+  if (!map || new Set(Object.values(map)).size !== Object.keys(map).length)
+    throw new ConfigError(
+      "PLUTO_CONFIG_INVALID",
+      "managed runtime requires a unique repository runtimeMap",
+    );
+  const selectors = [
+    env.SANDBLOCKS_RUNTIME,
+    env.SANDBLOCKS_ENVIRONMENT,
+    env.DOTLOCKER_RUNTIME_ENV,
+    env.PLUTO_RUNTIME_ENV,
+  ];
+  const explicit = [
+    flags.runtime,
+    env.DOTLOCKER_RUNTIME,
+    env.PLUTO_RUNTIME,
+    config.runtime,
+    env.ENVX_ENV,
+    env.ENVX_RUNTIME,
+  ];
+  const selector = selectors.find((v) => v !== undefined);
+  const runtime =
+    selector !== undefined ? Object.hasOwn(map, selector) && map[selector] : explicit.find(Boolean);
+  if (!runtime || !Object.values(map).includes(runtime))
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "missing or unknown managed runtime");
+  if (
+    selectors.some((v) => v !== undefined && map[v] !== runtime) ||
+    explicit.some((v) => v !== undefined && v !== runtime)
+  )
+    throw new ConfigError("PLUTO_CONFIG_INVALID", "managed runtime conflict");
+  return runtime;
 }
 
 function detectRuntime(config: ClientConfig, env: NodeJS.ProcessEnv): string | null {

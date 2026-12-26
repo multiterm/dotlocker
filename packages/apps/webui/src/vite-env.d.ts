@@ -12,7 +12,10 @@ interface Window {
   Keyname: {
     ready: Promise<KeynameTokens | null>;
     signIn(options: { mode: "modal"; callbackUri: string }): Promise<KeynameTokens | null>;
-    getAccessToken(): Promise<string | null>;
+    getAccessToken(options?: { minValidityMs?: number }): Promise<string | null>;
+    onAuthChange(
+      listener: (event: { authenticated: boolean; record?: { subject: string } | null }) => void,
+    ): () => void;
     signOut(): Promise<void>;
   };
 }

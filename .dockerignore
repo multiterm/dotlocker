@@ -7,6 +7,10 @@ dist
 !.env.example
 *.log
 .git
+.sandblocks
+.worktrees
+.locker
+.locker.local.json
 .gitignore
 .vscode
 .idea

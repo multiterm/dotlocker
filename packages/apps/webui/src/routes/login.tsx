@@ -47,9 +47,7 @@ function LoginPage() {
       if (!tokens) return;
       const accessToken = await window.Keyname.getAccessToken();
       if (!accessToken) throw new Error("Keyname did not return an access token");
-      const established = await session.api.establishKeynameSession(accessToken);
-      session.setOrg(established.org);
-      session.setMe(await session.api.me());
+      await session.signIn(accessToken);
       await navigate({ to: "/" });
     } catch (reason: unknown) {
       setError(errorMessage(reason));

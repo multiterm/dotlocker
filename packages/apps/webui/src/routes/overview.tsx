@@ -1,6 +1,17 @@
 import { createRoute, Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { runtimeKey } from "~webui/lib/runtime-queries";
 import { Skeleton } from "@dotlocker/ui";
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import { AppRoute } from "./app";
 import { useSession } from "~webui/lib/session";
 import type { AuditEntry } from "~webui/lib/api";
@@ -26,10 +37,6 @@ function ActivityChart({ events }: { events: AuditEntry[] }) {
       };
     });
   }, [events]);
-  const max = Math.max(1, ...points.map((point) => point.count));
-  const polyline = points
-    .map((point, index) => `${(index / 13) * 100},${42 - (point.count / max) * 36}`)
-    .join(" ");
   return (
     <section className="card overflow-hidden">
       <div className="flex items-start justify-between">
@@ -39,51 +46,46 @@ function ActivityChart({ events }: { events: AuditEntry[] }) {
         </div>
         <span className="pill">{events.length} events</span>
       </div>
-      <div className="mt-5 h-44">
-        <svg
-          viewBox="0 0 100 48"
-          className="h-full w-full overflow-visible"
-          preserveAspectRatio="none"
-          role="img"
-          aria-label="14 day activity chart"
-        >
-          <defs>
-            <linearGradient id="activity-fill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" stopColor="var(--pl-primary)" stopOpacity=".3" />
-              <stop offset="1" stopColor="var(--pl-primary)" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          <path
-            d={`M ${polyline} L 100 46 L 0 46 Z`}
-            fill="url(#activity-fill)"
-            className="pl-chart-enter"
-          />
-          <polyline
-            points={polyline}
-            fill="none"
-            stroke="var(--pl-primary)"
-            strokeWidth="1.4"
-            vectorEffect="non-scaling-stroke"
-            className="pl-chart-line"
-          />
-          {points.map((point, index) => (
-            <circle
-              key={point.label}
-              cx={(index / 13) * 100}
-              cy={42 - (point.count / max) * 36}
-              r="1"
-              fill="var(--pl-primary)"
-            >
-              <title>
-                {point.label}: {point.count}
-              </title>
-            </circle>
-          ))}
-        </svg>
-      </div>
-      <div className="flex justify-between text-[10px] text-[var(--pl-subtle)]">
-        <span>{points[0]?.label}</span>
-        <span>{points.at(-1)?.label}</span>
+      <div className="mt-5 h-48 w-full" role="img" aria-label="14 day activity line chart">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={points} margin={{ top: 8, right: 8, bottom: 0, left: -24 }}>
+            <CartesianGrid vertical={false} stroke="var(--pl-line)" strokeDasharray="3 3" />
+            <XAxis
+              dataKey="label"
+              axisLine={false}
+              tickLine={false}
+              tick={{ fill: "var(--pl-subtle)", fontSize: 10 }}
+              interval="preserveStartEnd"
+            />
+            <YAxis
+              allowDecimals={false}
+              axisLine={false}
+              tickLine={false}
+              tick={{ fill: "var(--pl-subtle)", fontSize: 10 }}
+              width={42}
+            />
+            <Tooltip
+              cursor={{ stroke: "var(--pl-line)" }}
+              contentStyle={{
+                background: "var(--pl-elevated)",
+                border: "1px solid var(--pl-line)",
+                borderRadius: "var(--pl-radius-xs)",
+                color: "var(--pl-text)",
+                fontSize: 12,
+              }}
+              formatter={(value) => [value, "Events"]}
+            />
+            <Line
+              type="monotone"
+              dataKey="count"
+              name="Events"
+              stroke="var(--pl-primary)"
+              strokeWidth={2}
+              dot={{ r: 2, fill: "var(--pl-primary)", strokeWidth: 0 }}
+              activeDot={{ r: 4, fill: "var(--pl-primary)", stroke: "var(--pl-elevated)" }}
+            />
+          </LineChart>
+        </ResponsiveContainer>
       </div>
     </section>
   );
@@ -95,32 +97,37 @@ function OverviewPage() {
   const grantCount = session.me?.grants.length ?? 0,
     orgCount = session.me?.orgs.length ?? 0,
     expiresAt = session.me?.token.expiresAt;
-  const [metrics, setMetrics] = useState({ files: 0, storage: 0, keys: 0, events: 0 });
-  const [events, setEvents] = useState<AuditEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    setLoading(true);
-    void Promise.allSettled([
-      session.api.files(session.org),
-      session.api.tokens(),
-      session.api.audit(session.org, 500),
-    ])
-      .then(([fileResult, keyResult, auditResult]) => {
-        const files = fileResult.status === "fulfilled" ? fileResult.value.files : [];
-        const audit = auditResult.status === "fulfilled" ? auditResult.value.audit : [];
-        setEvents(audit);
-        setMetrics({
-          files: files.length,
-          storage: files.reduce((total, file) => total + file.size, 0),
-          keys:
-            keyResult.status === "fulfilled"
-              ? keyResult.value.tokens.filter((key) => !key.revokedAt).length
-              : 0,
-          events: audit.length,
-        });
-      })
-      .finally(() => setLoading(false));
-  }, [session.api, session.org]);
+  const { api, org, me } = session;
+  const scoped = me?.authority === "tenancy";
+  const overview = useQuery({
+    queryKey: [...runtimeKey(org), "overview", me?.token.id],
+    enabled: !!me && me.token.org === org,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const [fileResult, keyResult, auditResult] = await Promise.allSettled([
+        api.files(org, undefined, undefined, undefined, signal),
+        api.tokens(me, signal),
+        api.audit(org, 500, signal),
+      ]);
+      const files = fileResult.status === "fulfilled" ? fileResult.value.files : undefined;
+      const keys =
+        keyResult.status === "fulfilled"
+          ? scoped
+            ? keyResult.value.sessions
+            : keyResult.value.tokens
+          : undefined;
+      return {
+        files: files?.length,
+        storage: files?.reduce((total, file) => total + file.size, 0),
+        keys: keys?.filter(
+          (key) => key.revokedAt === null && (key.expiresAt === null || key.expiresAt > Date.now()),
+        ).length,
+        events: auditResult.status === "fulfilled" ? auditResult.value.audit : undefined,
+      };
+    },
+  });
+  const loading = overview.isPending;
+  const metrics = overview.data;
   return (
     <div className="grid gap-5">
       <div className="grid cols-3">
@@ -129,7 +136,9 @@ function OverviewPage() {
             Active identity
           </p>
           <div className="truncate text-lg font-semibold">{email}</div>
-          <p className="mb-0 mt-1 text-xs text-[var(--pl-muted)]">Keyname sign-in identity</p>
+          <p className="mb-0 mt-1 text-xs text-[var(--pl-muted)]">
+            {scoped ? "Keyname sign-in identity" : "Standalone account"}
+          </p>
         </section>
         <section className="card">
           <p className="mb-3 mt-0 text-[10px] font-bold uppercase tracking-[.11em] text-[var(--pl-subtle)]">
@@ -137,7 +146,7 @@ function OverviewPage() {
           </p>
           <div className="text-3xl font-semibold">{grantCount}</div>
           <p className="mb-0 mt-1 text-xs text-[var(--pl-muted)]">
-            grants across {orgCount} organization{orgCount === 1 ? "" : "s"}
+            verified grants in {org} · {orgCount} accessible organization{orgCount === 1 ? "" : "s"}
           </p>
         </section>
         <section className="card">
@@ -156,10 +165,10 @@ function OverviewPage() {
       </div>
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {[
-          ["Managed files", metrics.files],
-          ["Stored bytes", metrics.storage.toLocaleString()],
-          ["Active API keys", metrics.keys],
-          ["Recent events", metrics.events],
+          ["Visible files", metrics?.files],
+          ["Visible bytes", metrics?.storage?.toLocaleString()],
+          [scoped ? "Active sessions" : "Active API keys", metrics?.keys],
+          ["Recent events", metrics?.events?.length],
         ].map(([label, value], index) => (
           <section
             key={label}
@@ -172,7 +181,7 @@ function OverviewPage() {
             {loading ? (
               <Skeleton className="h-8 w-20" />
             ) : (
-              <div className="text-2xl font-semibold">{value}</div>
+              <div className="text-2xl font-semibold">{value ?? "Unavailable"}</div>
             )}
           </section>
         ))}
@@ -180,7 +189,7 @@ function OverviewPage() {
       {loading ? (
         <Skeleton className="h-64 rounded-[var(--pl-radius-sm)]" />
       ) : (
-        <ActivityChart events={events} />
+        metrics?.events && <ActivityChart events={metrics.events} />
       )}
       <div className="grid cols-2">
         <section className="card">
@@ -196,7 +205,7 @@ function OverviewPage() {
             </div>
             <div className="flex justify-between border-b border-[var(--pl-line)] pb-3">
               <dt className="text-[var(--pl-muted)]">Identity provider</dt>
-              <dd className="m-0 font-semibold">Keyname</dd>
+              <dd className="m-0 font-semibold">{scoped ? "Keyname" : "Standalone"}</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[var(--pl-muted)]">API connection</dt>
@@ -215,10 +224,10 @@ function OverviewPage() {
               Open files →
             </Link>
             <Link
-              to="/tokens"
+              to="/settings/api-keys"
               className={`${action} border-[var(--pl-line)] bg-[var(--pl-surface)] text-[var(--pl-text)]`}
             >
-              Create API key
+              {scoped ? "Review sessions" : "Manage API keys"}
             </Link>
             <Link
               to="/releases"

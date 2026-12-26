@@ -1,5 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { applyPlutoTheme, plutoThemes, plutoModes, type PlutoMode, type PlutoTheme } from "@dotlocker/gds";
+import {
+  applyPlutoTheme,
+  plutoThemes,
+  plutoModes,
+  type PlutoMode,
+  type PlutoTheme,
+} from "@dotlocker/gds";
 
 // Shared cross-app preferences cookie (mirrors honeycluster/portal `ui-preferences`).
 // `theme` holds the light/dark mode (portal-compatible); `themeVariant` is the
@@ -44,7 +50,9 @@ function writePrefs(patch: Prefs): void {
 }
 
 function systemMode(): PlutoMode {
-  return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
 }
 
 function resolveMode(theme: Prefs["theme"]): PlutoMode {
@@ -54,7 +62,9 @@ function resolveMode(theme: Prefs["theme"]): PlutoMode {
 }
 
 function resolveVariant(variant: unknown): PlutoTheme {
-  return typeof variant === "string" && plutoThemes.includes(variant as PlutoTheme) ? (variant as PlutoTheme) : "Mono";
+  return typeof variant === "string" && plutoThemes.includes(variant as PlutoTheme)
+    ? (variant as PlutoTheme)
+    : "Mono";
 }
 
 const themeKey = "pluto.theme";
@@ -64,7 +74,9 @@ export function usePlutoTheme() {
   const [theme, setThemeState] = useState<PlutoTheme>(() => {
     const prefs = readPrefs();
     if (prefs.themeVariant !== undefined) return resolveVariant(prefs.themeVariant);
-    return resolveVariant(typeof localStorage !== "undefined" ? localStorage.getItem(themeKey) : null);
+    return resolveVariant(
+      typeof localStorage !== "undefined" ? localStorage.getItem(themeKey) : null,
+    );
   });
   const [mode, setModeState] = useState<PlutoMode>(() => {
     const prefs = readPrefs();

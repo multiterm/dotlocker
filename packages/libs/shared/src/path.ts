@@ -18,7 +18,7 @@ export function normalizePath(input: string): NormalizedPath {
   if (typeof input !== "string" || input.length === 0) {
     throw new InvalidPathError("path is empty", String(input));
   }
-  if (Buffer.byteLength(input, "utf8") > MAX_PATH_BYTES) {
+  if (input.length > MAX_PATH_BYTES || new TextEncoder().encode(input).length > MAX_PATH_BYTES) {
     throw new InvalidPathError(`path exceeds ${MAX_PATH_BYTES} bytes`, input);
   }
   if (input !== input.normalize("NFC")) {

@@ -6,7 +6,12 @@ export type ScrollAreaProps = HTMLAttributes<HTMLDivElement>;
 /** Native scroll container with the active Pluto theme's scrollbar treatment. */
 export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
   ({ className, ...props }, ref) => (
-    <div ref={ref} data-slot="scroll-area" className={cn("pl-scrollbar overflow-auto", className)} {...props} />
+    <div
+      ref={ref}
+      data-slot="scroll-area"
+      className={cn("pl-scrollbar overflow-auto", className)}
+      {...props}
+    />
   ),
 );
 ScrollArea.displayName = "ScrollArea";

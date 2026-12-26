@@ -3,9 +3,11 @@ import { randomBytes, scryptSync } from "node:crypto";
 import {
   openDb,
   createOrg,
+  createUser,
   mintToken,
   verifyToken,
   listTokens,
+  updateTokenScopes,
   revokeToken,
   type DB,
 } from "../src/index.js";
@@ -152,14 +154,10 @@ describe("token store", () => {
       // rather than coincidentally matching a different id.
       const shortId = "a".repeat(ID_LENGTH - 1);
       const secret = randomBytes(24).toString("base64url");
-      expect(() =>
-        verifyToken(db, `plt_${shortId}_${secret}`),
-      ).toThrow(UnauthorizedError);
+      expect(() => verifyToken(db, `plt_${shortId}_${secret}`)).toThrow(UnauthorizedError);
       // Missing the separator entirely must also fail.
       const id12 = "a".repeat(ID_LENGTH);
-      expect(() => verifyToken(db, `plt_${id12}${secret}`)).toThrow(
-        UnauthorizedError,
-      );
+      expect(() => verifyToken(db, `plt_${id12}${secret}`)).toThrow(UnauthorizedError);
     });
 
     it("accepts the happy-path 12-char id with separator at index 12", () => {
@@ -188,7 +186,31 @@ describe("token store", () => {
       });
       const list = listTokens(db, "acme");
       expect(list).toHaveLength(2);
-      expect(new Set(list.map(t => t.label))).toEqual(new Set(["first", "second"]));
+      expect(new Set(list.map((t) => t.label))).toEqual(new Set(["first", "second"]));
+    });
+
+    it("updates active user-key scopes", () => {
+      createUser(db, {
+        email: "owner@example.com",
+        password: "correct-horse-battery-staple",
+        verified: true,
+      });
+      const { record } = mintToken(db, {
+        org: "acme",
+        userEmail: "owner@example.com",
+        scopes: [{ path: "acme/portal/**", access: "read" }],
+      });
+      const updated = updateTokenScopes(db, record.id, "acme", [
+        { path: "acme/**", access: "read" },
+        { path: "acme/**", access: "write" },
+      ]);
+      expect(updated.scopes).toEqual([
+        { path: "acme/**", access: "read" },
+        { path: "acme/**", access: "write" },
+      ]);
+      expect(listTokens(db, "acme").find((token) => token.id === record.id)?.scopes).toEqual(
+        updated.scopes,
+      );
     });
 
     it("revoke is idempotent on the same call but fails the second time", () => {

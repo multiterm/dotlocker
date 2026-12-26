@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, statSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,10 +7,10 @@ import { dirname } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const distCli = resolve(__dirname, "..", "dist", "cli.js");
-const hasDistCli = existsSync(distCli);
+const clientBin = resolve(__dirname, "../../client/dist/bin.js");
 
 describe("dotlocker built CLI (dist/cli.js)", () => {
-  it.skipIf(!hasDistCli)("emits a non-empty bundle (> 2kB)", () => {
+  it("emits a non-empty bundle (> 2kB)", () => {
     // The entry is a thin launcher; the real code lives in dist/chunks/*, so
     // measure the entry plus its chunks.
     const chunksDir = resolve(__dirname, "..", "dist", "chunks");
@@ -23,7 +23,7 @@ describe("dotlocker built CLI (dist/cli.js)", () => {
     expect(size).toBeGreaterThan(2048);
   });
 
-  it.skipIf(!hasDistCli)("prints the command list when invoked with --help", () => {
+  it("prints the command list when invoked with --help", () => {
     const stdout = execFileSync(process.execPath, [distCli, "--help"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -36,7 +36,25 @@ describe("dotlocker built CLI (dist/cli.js)", () => {
     expect(stdout).toContain("capabilities");
   });
 
-  it.skipIf(!hasDistCli)("exits 0 on --help", () => {
+  it.each([distCli, clientBin])("redacts parser and handler failures in %s", (bin) => {
+    for (const [args, code] of [
+      [
+        ["pull", "--version", "001234567890", "--config", "does-not-exist.json"],
+        "DOTLOCKER_CONFIG_MISSING",
+      ],
+      [["status", "--not-an-option"], "DOTLOCKER_CONFIG_INVALID"],
+    ] as const) {
+      const result = spawnSync(process.execPath, [bin, ...args, "--json"], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, CI: "1" },
+      });
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(JSON.parse(result.stderr)).toEqual({ error: code, exitCode: 2 });
+    }
+  });
+
+  it("exits 0 on --help", () => {
     let exitCode = -1;
     try {
       execFileSync(process.execPath, [distCli, "--help"], {

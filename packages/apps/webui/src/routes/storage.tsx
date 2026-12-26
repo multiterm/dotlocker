@@ -1,115 +1,101 @@
 import { createRoute } from "@tanstack/react-router";
-import { useCallback, useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { AppRoute } from "./app";
 import { useSession } from "~webui/lib/session";
-import { errorMessage } from "~webui/lib/errors";
-import type { StorageStatus } from "~webui/lib/api";
+import { runtimeKey } from "~webui/lib/runtime-queries";
 
 export const StorageRoute = createRoute({
   getParentRoute: () => AppRoute,
   path: "/storage",
   component: StoragePage,
 });
-function bytes(value: number) {
-  return value < 1024 ** 2
-    ? `${(value / 1024).toFixed(1)} KiB`
-    : `${(value / 1024 ** 2).toFixed(1)} MiB`;
+
+function Paths({ title, paths, empty }: { title: string; paths: string[]; empty: string }) {
+  return (
+    <section className="card">
+      <h3>{title}</h3>
+      {paths.length ? (
+        paths.map((path) => (
+          <code key={path} className="block break-all py-1">
+            {path}
+          </code>
+        ))
+      ) : (
+        <p>{empty}</p>
+      )}
+    </section>
+  );
 }
+
 function StoragePage() {
-  const { api, org } = useSession();
-  const [status, setStatus] = useState<StorageStatus | null>(null);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      setStatus(await api.storageStatus());
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setLoading(false);
-    }
-  }, [api]);
-  useEffect(() => void load(), [load]);
+  const { api, org, me } = useSession();
+  const query = useQuery({
+    queryKey: [...runtimeKey(org), "storage", me?.token.id],
+    queryFn: ({ signal }) => api.storageStatus(org, signal),
+    enabled: !!me && me.token.org === org,
+    gcTime: 0,
+  });
+  // A failed refresh must not leave the last authorized inventory on screen.
+  const status = query.isSuccess && !query.isFetching ? query.data : undefined;
   return (
     <div className="grid gap-5">
       <section className="card">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3>Storage integrity</h3>
-            <p className="muted">
-              Compare {org} metadata with the active object backend without exposing object contents
-              or credentials.
+            <h3>Storage paths in {org}</h3>
+            <p>
+              Compare published heads and unversioned paths with the active projection. Unpublished
+              changes to a versioned runtime are excluded.
             </p>
           </div>
-          <button className="secondary" onClick={() => void load()}>
+          <button
+            className="secondary"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
             Run check
           </button>
         </div>
-        {error && <p className="err">{error}</p>}
-        {status && (
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <div>
-              <p className="text-xs text-[var(--pl-subtle)]">Backend</p>
-              <b className="capitalize">{status.backend}</b>
-            </div>
-            <div>
-              <p className="text-xs text-[var(--pl-subtle)]">Bucket</p>
-              <code>{status.bucket ?? "Local filesystem"}</code>
-            </div>
-            <div>
-              <p className="text-xs text-[var(--pl-subtle)]">Managed files</p>
-              <b>{status.files}</b>
-            </div>
-            <div>
-              <p className="text-xs text-[var(--pl-subtle)]">Logical usage</p>
-              <b>{bytes(status.bytes)}</b>
-            </div>
-          </div>
+        {query.isError && (
+          <p role="alert">
+            Could not verify storage paths. Check administrator access and storage availability.
+          </p>
         )}
-        {loading && <p className="muted">Checking storage…</p>}
+        {query.isFetching && <p role="status">Checking storage…</p>}
+        {status && (
+          <>
+            <p>
+              {status.backend === "garage" ? "S3-compatible" : "Filesystem"} · {status.files}{" "}
+              expected paths · {status.objects} stored paths · {status.bytes.toLocaleString()}{" "}
+              logical bytes
+            </p>
+            <p>
+              Checked {new Date(status.checkedAt).toLocaleString()}. Showing up to 100 paths per
+              list.
+            </p>
+          </>
+        )}
       </section>
       {status && (
-        <section className="grid gap-4 md:grid-cols-2">
-          <div className="card">
-            <h3>Missing objects</h3>
-            <p className="muted">Metadata entries whose current file object was not found.</p>
-            {status.missing.length ? (
-              status.missing.map((path) => (
-                <code key={path} className="block py-1">
-                  {path}
-                </code>
-              ))
-            ) : (
-              <p className="text-[var(--pl-success)]">No missing current objects.</p>
-            )}
-          </div>
-          <div className="card">
-            <h3>Orphan candidates</h3>
-            <p className="muted">
-              Current file objects without active metadata. Review only; this page never deletes
-              data.
-            </p>
-            {status.orphaned.length ? (
-              status.orphaned.map((path) => (
-                <code key={path} className="block py-1">
-                  {path}
-                </code>
-              ))
-            ) : (
-              <p className="text-[var(--pl-success)]">No orphan current objects.</p>
-            )}
-          </div>
-        </section>
+        <div className="grid gap-4 md:grid-cols-2">
+          <Paths
+            title="Missing projection paths"
+            paths={status.missing}
+            empty="No missing projection paths."
+          />
+          <Paths
+            title="Unexpected projection paths"
+            paths={status.orphaned}
+            empty="No unexpected projection paths."
+          />
+        </div>
       )}
       <section className="card">
-        <h3>Backup and maintenance</h3>
-        <p className="muted">
-          On Abby, run <code>pnpm abby:backup</code> before container or PostgreSQL updates. Use{" "}
-          <code>pnpm abby:update</code> for health-gated replacement and{" "}
-          <code>pnpm abby:status</code> to inspect containers. Garage data and PostgreSQL volumes
-          are never pruned by lifecycle scripts.
+        <h3>Review only</h3>
+        <p>
+          This comparison does not verify object digests, inspect snapshot contents or authorize
+          deletion. Recheck after concurrent writes and confirm the published version before
+          repairing a projection.
         </p>
       </section>
     </div>

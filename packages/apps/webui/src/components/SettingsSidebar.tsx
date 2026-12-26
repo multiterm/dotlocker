@@ -1,14 +1,14 @@
 import { Link } from "@tanstack/react-router";
-import { Separator, cn } from "@dotlocker/ui";
+import { cn } from "@dotlocker/ui";
 
 const settingsItems = [
   ["/settings", "General", "⌂"],
+  ["/settings/api-keys", "API keys & sessions", "⌁"],
   ["/settings/webhooks", "Webhooks", "↗"],
   ["/settings/integrations", "Integrations", "◇"],
 ] as const;
 const administrationItems = [
   ["/users", "Users & access", "○"],
-  ["/tokens", "API keys & sessions", "⌁"],
   ["/logs", "Admin logs", "◎"],
 ] as const;
 
@@ -35,24 +35,14 @@ function SettingsLink({ to, label, icon }: { to: SettingsPath; label: string; ic
   );
 }
 
-export function SettingsSidebar() {
+export function SettingsSidebar({ section }: { section: "settings" | "administration" }) {
+  const items = section === "settings" ? settingsItems : administrationItems;
   return (
-    <aside className="min-w-0 self-stretch overflow-y-auto border-r border-[var(--pl-line)] bg-[var(--pl-elevated)] px-3 py-5 max-md:overflow-visible max-md:border-b max-md:border-r-0 max-md:py-3">
-      <nav
-        className="grid gap-3 max-md:flex max-md:overflow-x-auto"
-        aria-label="Settings navigation"
-      >
-        <div className="grid gap-1 max-md:flex">
-          {settingsItems.map(([to, label, icon]) => (
-            <SettingsLink key={to} to={to} label={label} icon={icon} />
-          ))}
-        </div>
-        <Separator className="max-md:h-auto max-md:w-px max-md:self-stretch" />
-        <div className="grid gap-1 max-md:flex">
-          {administrationItems.map(([to, label, icon]) => (
-            <SettingsLink key={to} to={to} label={label} icon={icon} />
-          ))}
-        </div>
+    <aside className="min-w-0 self-stretch overflow-y-auto border-r border-[var(--pl-line)] bg-[var(--pl-elevated)] px-3 py-3 max-md:overflow-visible max-md:border-b max-md:border-r-0">
+      <nav className="grid gap-1 max-md:flex max-md:flex-wrap" aria-label={`${section} navigation`}>
+        {items.map(([to, label, icon]) => (
+          <SettingsLink key={to} to={to} label={label} icon={icon} />
+        ))}
       </nav>
     </aside>
   );

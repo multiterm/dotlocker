@@ -30,12 +30,14 @@ describe("users and services", () => {
       ownerEmail: "r@honeycluster.io",
       allowedSources: ["127.0.0.1", "region:us"],
     });
-    expect(() => mintToken(db, {
-      org: "honeycluster",
-      service: "portal",
-      userEmail: "r@honeycluster.io",
-      scopes: [{ path: "honeycluster/portal/**", access: "read" }],
-    })).toThrow(UnauthorizedError);
+    expect(() =>
+      mintToken(db, {
+        org: "honeycluster",
+        service: "portal",
+        userEmail: "r@honeycluster.io",
+        scopes: [{ path: "honeycluster/portal/**", access: "read" }],
+      }),
+    ).toThrow(UnauthorizedError);
 
     verifyUserEmail(db, "r@honeycluster.io");
     const { record } = mintToken(db, {

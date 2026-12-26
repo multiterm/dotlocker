@@ -66,6 +66,14 @@ export function validateScopes(scopes: readonly TokenScope[], org: string): void
   }
 }
 
+/** A write is narrow only when both the repository and runtime are pinned. */
+export function broadWrite(scope: TokenScope): boolean {
+  const [, repo, runtime] = scope.path.split("/");
+  return (
+    scope.access === "write" && (!repo || !runtime || repo.includes("*") || runtime.includes("*"))
+  );
+}
+
 export function scopeMatches(
   scopePath: string,
   scopeAccess: Access,

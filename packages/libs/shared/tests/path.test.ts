@@ -20,7 +20,7 @@ describe("normalizePath", () => {
     "acme/\0/file.txt",
     "Acme/file.txt",
     "a/file.txt",
-  ])("rejects %s", input => {
+  ])("rejects %s", (input) => {
     expect(() => normalizePath(input)).toThrow(InvalidPathError);
   });
 
@@ -31,6 +31,8 @@ describe("normalizePath", () => {
 
 describe("joinPath", () => {
   it("composes org/repo/runtime/relative path", () => {
-    expect(joinPath("acme", "portal", "preview", "config/app.json")).toBe("acme/portal/preview/config/app.json");
+    expect(joinPath("acme", "portal", "preview", "config/app.json")).toBe(
+      "acme/portal/preview/config/app.json",
+    );
   });
 });

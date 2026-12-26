@@ -105,7 +105,7 @@ export function serviceWarningForRequest(
   return `request source not registered for ${service.org}/${service.name}: ip=${requestIp ?? "unknown"} region=${requestRegion ?? "unknown"}`;
 }
 
-function rowToService(row: {
+export function rowToService(row: {
   org: string;
   name: string;
   owner_email: string | null;
@@ -125,8 +125,8 @@ function rowToService(row: {
     name: row.name,
     ownerEmail: row.owner_email,
     allowedSources,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   };
 }
 

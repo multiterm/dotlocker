@@ -1,12 +1,7 @@
 // #region -- RBAC grants -----------------------------------
 
 import type { DB } from "./db.js";
-import {
-  ConflictError,
-  ForbiddenError,
-  InvalidPathError,
-  NotFoundError,
-} from "@dotlocker/shared";
+import { ConflictError, ForbiddenError, InvalidPathError, NotFoundError } from "@dotlocker/shared";
 import { isValidOrgName, isValidSegment, normalizePath } from "@dotlocker/shared";
 import type { Access } from "@dotlocker/shared";
 import { getUser } from "./users.js";
@@ -289,8 +284,8 @@ export function requireOrgAdmin(db: DB, email: string | null | undefined, org: s
   if (!isOrgAdmin(db, email, org)) throw new ForbiddenError("org admin required");
 }
 
-function accessAllows(grant: GrantAccess, request: Access): boolean {
-  return grant === "admin" || grant === request || (grant === "write" && request === "read");
+export function accessAllows(grant: GrantAccess, request: Access): boolean {
+  return grant === "admin" || grant === request;
 }
 
 function normalizeEmail(email: string): string {
@@ -308,7 +303,7 @@ function assertName(name: string, label: string): void {
   if (!isValidSegment(name)) throw new InvalidPathError(`invalid ${label}`, name);
 }
 
-function assertAccess(access: GrantAccess): void {
+export function assertAccess(access: GrantAccess): void {
   if (!["read", "write", "admin"].includes(access))
     throw new ConflictError(`invalid grant access '${access}'`);
 }

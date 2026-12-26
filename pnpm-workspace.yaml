@@ -2,22 +2,22 @@ packages:
   - packages/libs/*
   - packages/apps/*
 
-# Multiterm beta packages are pinned and integrity-locked but intentionally
-# consumed immediately by this integration workspace.
-minimumReleaseAge: 0
+# Shared client, CLI and wire-contract ranges. Packed consumers must resolve
+# ordinary semver dependencies, never workspace or catalog references.
+catalog:
+  '@types/yargs': ^17.0.33
+  jiti: ^2.7.0
+  prompts: ^2.4.2
+  yargs: ^17.7.0
+  zod: ^4.4.3
+
+minimumReleaseAge: 1440
 
 allowBuilds:
   better-sqlite3: true
   esbuild: true
 
+# Only previously excepted, exact integration builds still in this lockfile.
 minimumReleaseAgeExclude:
-  - '@multiterm/rune@0.4.1-b.15'
-  - '@multiterm/release-sdk@0.4.1-b.18'
-  - '@multiterm/release@0.4.1-b.18'
-  - '@multiterm/release@0.4.1-b.19'
-  - '@multiterm/release-sdk@0.4.1-b.19'
-  - '@multiterm/release@0.4.1-b.20'
   - '@multiterm/rune-trpc@0.1.0-b.2'
   - '@multiterm/rune@0.4.1-b.17'
-  - '@sandblocks/cli@0.3.0'
-  - '@sandblocks/sdk@0.3.0'

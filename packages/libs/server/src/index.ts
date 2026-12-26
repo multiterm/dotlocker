@@ -1,8 +1,12 @@
 // #region -- Server-side public surface --------------------
 
 export { openDb } from "./db.js";
+export type { ReleaseEvidenceReader } from "./release-policy.js";
+export { signedReleaseEvidence } from "./signed-evidence.js";
 export type { DB } from "./db.js";
-export { openPostgresDb } from "./db/postgres.js";
+export { openServiceDb, assertSqliteSchema } from "./db/sqlite.js";
+export { openPostgresDb, assertPostgresSchema } from "./db/postgres.js";
+export { migratePostgres } from "./db/postgres-migrate.js";
 export type { PgDB } from "./db/postgres.js";
 
 export {
@@ -27,7 +31,15 @@ export {
 } from "./services.js";
 export type { ServiceRecord, UpsertServiceInput } from "./services.js";
 
-export { createOrg, listOrgs, mintToken, verifyToken, listTokens, revokeToken } from "./tokens.js";
+export {
+  createOrg,
+  listOrgs,
+  mintToken,
+  verifyToken,
+  listTokens,
+  updateTokenScopes,
+  revokeToken,
+} from "./tokens.js";
 export type { TokenRecord, MintTokenInput, MintTokenResult } from "./tokens.js";
 
 export { FileStore } from "./files.js";
@@ -87,6 +99,11 @@ export {
   listWebhookDeliveries,
 } from "./webhooks.js";
 export type { WebhookRecord, WebhookDelivery } from "./webhooks.js";
+export { operationsStore, type OperationsStore } from "./operations-store.js";
+export { webhookBatch } from "./webhook-worker.js";
+export type { Backend } from "./db/backend.js";
+export { retentionPreview, type BlobInfo, type BlobInventory } from "./retention.js";
+export { authMutations, type AuthMutations } from "./auth-mutations.js";
 
 export { buildServer, type BuildServerOptions } from "./http.js";
 

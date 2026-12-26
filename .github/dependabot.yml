@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    # Review proposals separately. No automatic merge or grouped major migrations.
+    groups:
+      server:
+        patterns: ["fastify", "@fastify/*"]
+        update-types: [minor, patch]
+      storage:
+        patterns: ["@aws-sdk/*", "postgres", "drizzle-orm", "better-sqlite3", "@types/better-sqlite3"]
+        update-types: [minor, patch]
+      mcp:
+        patterns: ["@modelcontextprotocol/*"]
+        update-types: [minor, patch]
+      dashboard:
+        patterns: ["react", "react-dom", "@types/react*", "@tanstack/*", "tailwindcss", "@tailwindcss/*"]
+        update-types: [minor, patch]
+      build-and-test:
+        patterns: ["vite", "vite-plugin-dts", "@vitejs/*", "vitest", "typescript", "tsx", "playwright", "axe-core"]
+        update-types: [minor, patch]
+      formatting:
+        patterns: ["prettier"]
+        update-types: [minor, patch]
