@@ -10,9 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   assertPostgresSchema,
   authMutations,
+  initializeDevelopmentPostgres,
   migratePostgres,
   operationsStore,
   PostgresMetadataStore,
+  S3ObjectStore,
 } from "../packages/libs/server/dist/index.js";
 import { exerciseMetadata, exerciseMisboundHead } from "../tests/fixtures/metadata-contract.mjs";
 import { exerciseRetention } from "../tests/fixtures/retention-contract.mjs";
@@ -59,6 +61,64 @@ async function service(command, args, cwd, extra, ready, exercise) {
   }
 }
 
+async function exerciseDevelopmentSchema(sql, connect) {
+  const refusal = /Expected an empty development database/;
+  await assert.rejects(initializeDevelopmentPostgres(sql), refusal);
+  const ownerPassword = secret();
+  const apiPassword = secret();
+  await sql.begin(async (tx) => {
+    await tx`SELECT set_config('fixture.owner', ${ownerPassword}, true),
+                    set_config('fixture.api', ${apiPassword}, true)`;
+    await tx`DO $$ BEGIN
+      EXECUTE format('CREATE ROLE dotlocker_dev_owner LOGIN PASSWORD %L', current_setting('fixture.owner'));
+      EXECUTE format('CREATE ROLE dotlocker_dev_api LOGIN PASSWORD %L', current_setting('fixture.api'));
+    END $$`;
+  });
+  await sql`CREATE DATABASE dotlocker_dev OWNER dotlocker_dev_owner`;
+  await sql`REVOKE ALL ON DATABASE dotlocker_dev FROM PUBLIC`;
+  await sql`GRANT CONNECT ON DATABASE dotlocker_dev TO dotlocker_dev_api`;
+  const owner = connect("dotlocker_dev", "dotlocker_dev_owner", ownerPassword);
+  const api = connect("dotlocker_dev", "dotlocker_dev_api", apiPassword);
+  try {
+    await owner`REVOKE CREATE ON SCHEMA public FROM PUBLIC`;
+    await assert.rejects(initializeDevelopmentPostgres(api), refusal);
+    await owner`CREATE TABLE prior_data (id int)`;
+    await assert.rejects(initializeDevelopmentPostgres(owner), refusal);
+    const [before] = await owner`SELECT to_regclass('public.orgs') AS orgs`;
+    assert.equal(before.orgs, null);
+    await owner`DROP TABLE prior_data`;
+    await initializeDevelopmentPostgres(owner);
+    await assert.rejects(initializeDevelopmentPostgres(owner), refusal);
+    const development = { development: true };
+    await assert.rejects(assertPostgresSchema(owner, development));
+    await assert.rejects(assertPostgresSchema(api, development));
+    await owner`GRANT USAGE ON SCHEMA public TO dotlocker_dev_api`;
+    await owner`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dotlocker_dev_api`;
+    await owner`GRANT USAGE ON SEQUENCE public.audit_id_seq TO dotlocker_dev_api`;
+    await assertPostgresSchema(api, development);
+    await assert.rejects(api`CREATE TABLE must_not_exist (id int)`, { code: "42501" });
+    await owner`GRANT CREATE ON SCHEMA public TO dotlocker_dev_api`;
+    await assert.rejects(assertPostgresSchema(api, development));
+    await owner`REVOKE CREATE ON SCHEMA public FROM dotlocker_dev_api`;
+    await sql`GRANT dotlocker_dev_owner TO dotlocker_dev_api`;
+    await assert.rejects(assertPostgresSchema(api, development));
+    await sql`REVOKE dotlocker_dev_owner FROM dotlocker_dev_api`;
+    await assertPostgresSchema(api, development);
+    await operationsStore({ sql: api }).record({
+      org: "-",
+      tokenId: null,
+      ip: null,
+      action: "auth_fail",
+      path: "/v1/me",
+      status: 401,
+    });
+    const [row] = await owner`SELECT count(*)::int AS count FROM audit WHERE status = 401`;
+    assert.equal(row.count, 1);
+  } finally {
+    await Promise.all([owner, api].map((client) => client.end({ timeout: 1 })));
+  }
+}
+
 async function postgresFixture(root) {
   const postgres = fromServer("postgres");
   const data = join(root, "data");
@@ -85,13 +145,13 @@ async function postgresFixture(root) {
   );
   rmSync(pwfile);
   assert.equal(init.status, 0, "Disposable initdb failed");
-  const connect = () =>
+  const connect = (database = "postgres", username = "fixture", pass = password) =>
     postgres({
       host: root,
       port: 5432,
-      database: "postgres",
-      username: "fixture",
-      password,
+      database,
+      username,
+      password: pass,
       max: 1,
       connect_timeout: 2,
       onnotice: () => {},
@@ -114,6 +174,7 @@ async function postgresFixture(root) {
         }
       },
       async () => {
+        await exerciseDevelopmentSchema(sql, connect);
         await assert.rejects(assertPostgresSchema(sql));
         // Force a mid-migration failure; no earlier DDL may survive the transaction.
         await sql`CREATE TABLE runtime_versions (incompatible integer)`;
@@ -267,9 +328,18 @@ async function minioFixture(root, runTests) {
         credentials: { accessKeyId, secretAccessKey },
       });
       try {
+        const store = new S3ObjectStore({
+          endpoint,
+          bucket,
+          accessKeyId,
+          secretAccessKey,
+          region: "us-east-1",
+        });
+        await assert.rejects(store.ready());
         await client.send(new CreateBucketCommand({ Bucket: bucket }), {
           abortSignal: AbortSignal.timeout(5000),
         });
+        await store.ready();
         runTests({
           DOTLOCKER_TEST_S3_ENDPOINT: endpoint,
           DOTLOCKER_TEST_S3_BUCKET: bucket,

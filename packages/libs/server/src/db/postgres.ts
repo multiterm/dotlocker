@@ -11,10 +11,31 @@ export interface OpenPostgresOptions {
   readonly max?: number;
 }
 
-// Validate the installed schema without acquiring DDL privileges, reading rows or
-// repairing a partially applied migration on a service connection.
-export async function assertPostgresSchema(sql: postgres.Sql): Promise<void> {
+// URL checks alone cannot detect a proxy substituting a different database or
+// role, or a service login that was accidentally given the owner's privileges.
+async function assertDevelopmentLogin(sql: postgres.Sql): Promise<void> {
+  const [target] = await sql`
+    SELECT current_database() = 'dotlocker_dev' AND current_schema() = 'public'
+       AND current_user = 'dotlocker_dev_api' AND session_user = current_user
+       AND pg_get_userbyid(d.datdba) = 'dotlocker_dev_owner'
+       AND NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean
+       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+       AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
+       AND NOT has_database_privilege(current_database(), 'CREATE')
+       AND NOT has_schema_privilege('public', 'CREATE') AS admitted
+    FROM pg_roles r, pg_database d
+    WHERE r.rolname = current_user AND d.datname = current_database()`;
+  if (target?.admitted !== true) throw new Error("Unexpected development database or privileges");
+}
+
+// Validate startup and readiness without acquiring DDL privileges, reading
+// product rows or repairing a partially applied migration.
+export async function assertPostgresSchema(
+  sql: postgres.Sql,
+  { development = process.env.SANDBLOCKS_DEVELOPMENT === "true" } = {},
+): Promise<void> {
   try {
+    if (development) await assertDevelopmentLogin(sql);
     await sql`SELECT u.keyname_subject, u.totp_secret, u.totp_enabled_at, t.service, a.warning, p.sha256,
       f.deleted_at, v.restored_from, h.version_hash, b.expires_at, r.sha256, w.enabled,
       w.signing_secret, w.url, w.events, w.last_delivered_at, w.last_status, d.status, d.payload,

@@ -6,7 +6,7 @@ export { signedReleaseEvidence } from "./signed-evidence.js";
 export type { DB } from "./db.js";
 export { openServiceDb, assertSqliteSchema } from "./db/sqlite.js";
 export { openPostgresDb, assertPostgresSchema } from "./db/postgres.js";
-export { migratePostgres } from "./db/postgres-migrate.js";
+export { initializeDevelopmentPostgres, migratePostgres } from "./db/postgres-migrate.js";
 export type { PgDB } from "./db/postgres.js";
 
 export {

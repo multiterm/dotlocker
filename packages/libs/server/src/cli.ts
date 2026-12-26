@@ -7,7 +7,7 @@ import { openServiceDb } from "./db/sqlite.js";
 import { databaseUrl, openBackend } from "./db/backend.js";
 import { runWebhookWorker, webhookTransport } from "./webhook-worker.js";
 import { FileStore, filesystemInventory } from "./files.js";
-import { configuredS3Store, objectStoreFromEnvironment } from "./object-store.js";
+import { configuredS3Store } from "./object-store.js";
 import { retentionPreview } from "./retention.js";
 import { buildServer } from "./http.js";
 import { signedReleaseEvidence } from "./signed-evidence.js";
@@ -81,7 +81,7 @@ const serveCommand: CommandModule<unknown, ServeArgs> = {
   handler: async (args) => {
     const releaseEvidence = signedReleaseEvidence(process.env.DOTLOCKER_RELEASE_EVIDENCE);
     mkdirSync(args.data, { recursive: true });
-    const store = objectStoreFromEnvironment(new FileStore({ root: join(args.data, "files") }));
+    const store = configuredS3Store() ?? new FileStore({ root: join(args.data, "files") });
     const app = await buildServer({
       sqlitePath: join(args.data, "pluto.db"),
       store,

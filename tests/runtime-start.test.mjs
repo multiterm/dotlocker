@@ -244,6 +244,78 @@ test("managed launcher fails closed before creating local storage without durabl
   assert.equal(existsSync(env.DOTLOCKER_DATA_DIR), false);
 });
 
+test("development requires isolated stores before touching the filesystem", (t) => {
+  const env = {
+    ...fixture(t),
+    SANDBLOCKS_DEVELOPMENT: "true",
+    SANDBLOCKS_SERVICE_ID: "dotlocker",
+    SANDBLOCKS_RUNTIME: "dev",
+    DOTLOCKER_DATABASE_URL:
+      "postgresql://dotlocker_dev_api:fixture@127.0.0.1:1/dotlocker_dev?sslmode=verify-full",
+    DOTLOCKER_S3_ENDPOINT: "https://objects.invalid",
+    DOTLOCKER_S3_BUCKET: "dotlocker-dev",
+    DOTLOCKER_S3_ACCESS_KEY: "key-fixture",
+    DOTLOCKER_S3_SECRET_KEY: "secret-fixture",
+  };
+  const run = (overrides, launcher = "development-start.mjs") => {
+    const script = join(root, "scripts/workflow", launcher);
+    const child = spawnSync(process.execPath, [script], {
+      cwd,
+      env: { ...env, ...overrides },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.ok(child.status !== null && child.status > 0);
+    assert.doesNotMatch(
+      child.stdout + child.stderr,
+      /fixture|objects\.invalid|postgresql:|listening/i,
+    );
+  };
+  for (const overrides of [
+    { DOTLOCKER_DATABASE_URL: "" },
+    { DOTLOCKER_S3_SECRET_KEY: "" },
+    { DOTLOCKER_S3_BUCKET: "dotlocker-preview" },
+    { SANDBLOCKS_RUNTIME: "prod" },
+  ]) {
+    run(overrides);
+    assert.equal(existsSync(env.DOTLOCKER_DATA_DIR), false);
+  }
+  // A stale preview command must not bypass the development admission checks.
+  run({}, "sandblocks-start.mjs");
+  assert.equal(existsSync(env.DOTLOCKER_DATA_DIR), false);
+  // Admitted but unreachable PostgreSQL must not fall back to SQLite or disk objects.
+  run({});
+  assert.equal(existsSync(env.DOTLOCKER_DATA_DIR), true);
+  for (const name of ["pluto.db", "files"])
+    assert.equal(existsSync(join(env.DOTLOCKER_DATA_DIR, name)), false);
+});
+
+test("development initializer rejects service credentials and unconfirmed runs", (t) => {
+  const script = join(root, "scripts/workflow/initialize-development.mjs");
+  const url =
+    "postgresql://dotlocker_dev_api:fixture@127.0.0.1:1/dotlocker_dev?sslmode=verify-full";
+  for (const [args, extra] of [
+    [[], {}],
+    [["--confirm-empty-development"], { DOTLOCKER_DATABASE_URL: url }],
+    [["--confirm-empty-development"], { DOTLOCKER_MIGRATION_DATABASE_URL: url }],
+    [["--confirm-empty-development"], { SANDBLOCKS_RUNTIME: "dev" }],
+  ]) {
+    const child = spawnSync(process.execPath, [script, ...args], {
+      cwd,
+      env: {
+        HOME: fixture(t).HOME,
+        DOTLOCKER_MIGRATION_DATABASE_URL: url.replace("dev_api", "dev_owner"),
+        ...extra,
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, /initialization not confirmed/);
+    assert.doesNotMatch(child.stdout + child.stderr, /fixture|dotlocker_dev|postgresql:/);
+  }
+});
+
 test(
   "built service on isolated storage reports health separately from readiness and auth",
   { timeout: 20000 },
