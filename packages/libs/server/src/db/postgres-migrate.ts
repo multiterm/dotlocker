@@ -3,7 +3,42 @@
 import postgres from "postgres";
 
 export async function migratePostgres(sql: postgres.Sql): Promise<void> {
+  await applySchema(sql, false);
+}
+
+// Separate entry point: an older build must not silently ignore a new guard
+// argument and apply an unrestricted migration instead.
+export async function initializeDevelopmentPostgres(sql: postgres.Sql): Promise<void> {
+  await applySchema(sql, true);
+}
+
+async function admitEmptyDevelopment(tx: postgres.TransactionSql): Promise<void> {
+  await tx`SET LOCAL lock_timeout = '5s'`;
+  await tx`SET LOCAL statement_timeout = '20s'`;
+  await tx`SET LOCAL search_path = public`;
+  // Serialize cooperating initializers. The owner must still fence other writers.
+  await tx`SELECT pg_advisory_xact_lock(hashtext('dotlocker:initialize-development'))`;
+  const [target] = await tx`
+    SELECT current_database() = 'dotlocker_dev'
+       AND current_user = 'dotlocker_dev_owner' AND session_user = current_user
+       AND current_schema() = 'public' AND NOT pg_is_in_recovery()
+       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+       AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
+       AND NOT EXISTS (SELECT FROM pg_namespace
+                       WHERE nspname NOT IN ('public', 'information_schema')
+                         AND nspname !~ '^pg_')
+       AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+       AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+       AND NOT EXISTS (SELECT FROM pg_type WHERE typnamespace = 'public'::regnamespace)
+       AS admitted
+    FROM pg_roles r JOIN pg_database d ON d.datdba = r.oid
+    WHERE r.rolname = current_user AND d.datname = current_database()`;
+  if (target?.admitted !== true) throw new Error("Expected an empty development database");
+}
+
+async function applySchema(sql: postgres.Sql, freshDevelopment: boolean): Promise<void> {
   await sql.begin(async (tx) => {
+    if (freshDevelopment) await admitEmptyDevelopment(tx);
     await tx`CREATE TABLE IF NOT EXISTS orgs (name text PRIMARY KEY, created_at bigint NOT NULL)`;
     await tx`CREATE TABLE IF NOT EXISTS users (email text PRIMARY KEY, password_hash text NOT NULL, password_salt text NOT NULL, verified_at bigint, created_at bigint NOT NULL, totp_secret text, totp_enabled_at bigint, keyname_subject text)`;
     await tx`ALTER TABLE users ADD COLUMN IF NOT EXISTS keyname_subject text,

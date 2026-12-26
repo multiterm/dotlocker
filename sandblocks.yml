@@ -32,7 +32,7 @@ services:
     command: [node, ../../../scripts/workflow/sandblocks-start.mjs]
     development:
       command: [node, --watch, ../../../scripts/workflow/development-start.mjs]
-      health: /v1/health
+      health: /v1/ready
     port: 3000
     health: /v1/health
     resources: { memory: 2g, cpus: "2" }
