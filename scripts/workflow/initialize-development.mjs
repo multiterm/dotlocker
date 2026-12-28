@@ -15,12 +15,17 @@ try {
     throw new Error("Expected a separate administrator session");
   const url = env.DOTLOCKER_MIGRATION_DATABASE_URL;
   assertDevelopmentDatabase(url, "dotlocker_dev_owner");
-  const { initializeDevelopmentPostgres } =
+  const { developmentPostgresTls, initializeDevelopmentPostgres } =
     await import("../../packages/libs/server/dist/index.js");
   const require = createRequire(
     new URL("../../packages/libs/server/package.json", import.meta.url),
   );
-  const sql = require("postgres")(url, { max: 1, connect_timeout: 5, onnotice: () => {} });
+  const sql = require("postgres")(url, {
+    ssl: developmentPostgresTls(url),
+    max: 1,
+    connect_timeout: 5,
+    onnotice: () => {},
+  });
   try {
     await initializeDevelopmentPostgres(sql);
   } finally {

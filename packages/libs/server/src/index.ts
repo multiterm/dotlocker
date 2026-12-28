@@ -5,7 +5,7 @@ export type { ReleaseEvidenceReader } from "./release-policy.js";
 export { signedReleaseEvidence } from "./signed-evidence.js";
 export type { DB } from "./db.js";
 export { openServiceDb, assertSqliteSchema } from "./db/sqlite.js";
-export { openPostgresDb, assertPostgresSchema } from "./db/postgres.js";
+export { openPostgresDb, assertPostgresSchema, developmentPostgresTls } from "./db/postgres.js";
 export { initializeDevelopmentPostgres, migratePostgres } from "./db/postgres-migrate.js";
 export type { PgDB } from "./db/postgres.js";
 
