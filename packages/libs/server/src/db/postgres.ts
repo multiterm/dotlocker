@@ -1,5 +1,6 @@
 // #region -- Drizzle/Postgres connection -------------------
 
+import { checkServerIdentity, type ConnectionOptions } from "node:tls";
 import postgres from "postgres";
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import * as schema from "./schema.js";
@@ -9,6 +10,25 @@ export type PgDB = PostgresJsDatabase<typeof schema>;
 export interface OpenPostgresOptions {
   readonly url?: string;
   readonly max?: number;
+}
+
+// postgres.js upgrades an existing socket without SNI for IP literals. Node can
+// then pass "localhost" to the verifier. Check the approved URL host instead,
+// without setting an IP as SNI or disabling certificate chain validation.
+export function developmentPostgresTls(url: string): ConnectionOptions {
+  const target = URL.parse(url);
+  if (
+    !target?.hostname ||
+    !["postgres:", "postgresql:"].includes(target.protocol) ||
+    !/^[a-zA-Z0-9.-]+$/.test(target.hostname) ||
+    target.search !== "?sslmode=verify-full"
+  )
+    throw new Error("Expected a single verified development PostgreSQL host");
+  const { hostname } = target;
+  return {
+    rejectUnauthorized: true,
+    checkServerIdentity: (_host, cert) => checkServerIdentity(hostname, cert),
+  };
 }
 
 // URL checks alone cannot detect a proxy substituting a different database or
@@ -64,7 +84,11 @@ export async function openPostgresDb(
     throw new Error(
       "PLUTO_DATABASE_URL or DATABASE_URL is required for Postgres-backed Pluto auth",
     );
-  const client = postgres(url, { max: options.max ?? 10, connect_timeout: 5 });
+  const client = postgres(url, {
+    max: options.max ?? 10,
+    connect_timeout: 5,
+    ...(process.env.SANDBLOCKS_DEVELOPMENT === "true" && { ssl: developmentPostgresTls(url) }),
+  });
   try {
     await assertPostgresSchema(client);
     return { db: drizzle(client, { schema }), client };
