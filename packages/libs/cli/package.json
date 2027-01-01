@@ -57,7 +57,7 @@
     "@types/yargs": "catalog:",
     "better-sqlite3": "^11.0.0",
     "drizzle-orm": "^0.45.2",
-    "fastify": "^5.0.0",
+    "fastify": "^5.12.10",
     "jiti": "catalog:",
     "postgres": "^3.4.9",
     "prompts": "catalog:",
